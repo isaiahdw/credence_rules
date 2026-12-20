@@ -1,0 +1,11 @@
+[
+  {"name": "hexpm", "url": "https://github.com/hexpm/hexpm", "commit": "288b29d6f77241f27eea0f4e5aa5f5b28354f3cd", "kind": "maintained"},
+  {"name": "livebook", "url": "https://github.com/livebook-dev/livebook", "commit": "932cf1d97e1115680e37f4888098f43d51878a46", "kind": "maintained"},
+  {"name": "changelog.com", "url": "https://github.com/thechangelog/changelog.com", "commit": "31c433019df946a309896a69ddc787d590ef9850", "kind": "maintained"},
+  {"name": "glamscribe", "url": "https://github.com/tpendragon/glamscribe", "commit": "ba8e7eb90239c1bd4582067db3969e1cdc3dd1ee", "kind": "vibe-coded"},
+  {"name": "vibe-game-portal", "url": "https://github.com/noxiouz/vibe-game-portal", "commit": "687419e06869299f70d439abbf95b54d6856f760", "kind": "vibe-coded"},
+  {"name": "snap_vault", "url": "https://github.com/brendon9x/snap_vault", "commit": "f4dadf4fcfbb89604efa33b36af8ba578b3466f4", "kind": "vibe-coded"},
+  {"name": "nx_tinygrad", "url": "https://github.com/pikdum/nx_tinygrad", "commit": "97831d8d7b509c14e40049015bcf2642df93d094", "kind": "vibe-coded"},
+  {"name": "katanaute", "url": "https://github.com/supermaciz/katanaute", "commit": "860d475941a92c5b58427f5c540f0889848abbc1", "kind": "vibe-coded"},
+  {"name": "borderland_jomo", "url": "https://github.com/cheerfulstoic/borderland_jomo", "commit": "f7629e167d7c7351d548fbee4b33ece9ffbb7fb1", "kind": "vibe-coded"}
+]

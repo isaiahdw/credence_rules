@@ -11,6 +11,7 @@ defmodule CredenceRules.MixProject do
       elixir: "~> 1.19",
       start_permanent: false,
       deps: deps(),
+      aliases: aliases(),
       description: description(),
       package: package(),
       source_url: @source_url
@@ -19,6 +20,12 @@ defmodule CredenceRules.MixProject do
 
   def application do
     [extra_applications: [:logger]]
+  end
+
+  # `mix credence.eval` runs the catalog over the evaluation corpus; see
+  # docs/evaluation.md.
+  defp aliases do
+    ["credence.eval": "run --no-start eval/run.exs"]
   end
 
   defp deps do
