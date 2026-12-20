@@ -563,13 +563,14 @@ defmodule Mix.Tasks.Credence.Check do
           new_issues: new_issues,
           baselined_issues: baselined_issues,
           baseline_status: baseline_status,
-          score: %{overall: overall, by_category: by_category, totals: totals}
+          score: %{overall: overall, by_category: by_category, totals: totals} = score
         } = report
 
         payload = %{
           score: overall,
           scores_by_category: by_category,
           totals: totals,
+          per_kloc: score.per_kloc,
           baseline: baseline_summary(baseline_status, new_issues, baselined_issues),
           changed: Map.get(report, :changed),
           findings: length(issues)

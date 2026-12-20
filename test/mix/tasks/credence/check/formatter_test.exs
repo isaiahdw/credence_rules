@@ -364,6 +364,31 @@ defmodule Mix.Tasks.Credence.Check.FormatterTest do
     end
   end
 
+  describe "render/2 — findings per 1,000 lines" do
+    # One finding over five files of 100 lines each: 2.0 per 1,000 lines.
+    defp rated_report,
+      do: build_report([finding("lib/a.ex", :rescue_catch_all, 3, "bare rescue")], 5)
+
+    test ":text prints the rate in the summary" do
+      assert Formatter.render(:text, rated_report()) =~ "Per 1,000 lines: 2.0 findings"
+    end
+
+    test ":github appends the rate to the summary annotation" do
+      assert Formatter.render(:github, rated_report()) =~ "2.0 finding(s) per 1,000 lines."
+    end
+
+    test ":ai carries both rates" do
+      payload = :ai |> Formatter.render(rated_report()) |> Jason.decode!()
+      assert payload["findings_per_kloc"] == 2.0
+      assert payload["weighted_per_kloc"] == 10.0
+    end
+
+    test ":sarif carries the rate in the run properties" do
+      %{"runs" => [run]} = :sarif |> Formatter.render(rated_report()) |> Jason.decode!()
+      assert run["properties"] == %{"lines" => 500, "findingsPerKloc" => 2.0, "weightedPerKloc" => 10.0}
+    end
+  end
+
   defp build_report(issues, file_count) do
     files = issues |> Enum.map(& &1.path) |> Enum.uniq()
 

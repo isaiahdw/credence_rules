@@ -62,9 +62,9 @@ defmodule CredenceRules.CrossFile.ModuleInstability do
 
   A deep protocol module — narrow interface, large cohesive body that
   reaches across crypto / TLV / framing / transport for one vertical
-  flow — scores zero signals and is spared. (An earlier `:multi_domain`
-  signal counted that fan-out as a smell; it was removed because
-  "unrelated vs cohesive" isn't decidable from the dependency graph.)
+  flow — scores zero signals and is spared: whether a fan-out is
+  cohesive or unrelated isn't decidable from the dependency graph, so
+  fan-out across domains is not a signal.
   A shallow god-module — wide interface that's also large, or sits in a
   cycle, or has a pile of callbacks — trips two and fires.
 

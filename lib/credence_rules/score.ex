@@ -79,6 +79,15 @@ defmodule CredenceRules.Score do
     boundary: n, advisory: n, weighted_findings: n}`. Line and
     file totals are informational only — not in the score
     formula. `weighted_findings` exposes the formula's input.
+  - `:per_kloc` — `%{findings: float, weighted: float}`: findings and
+    weighted findings per 1,000 non-empty lines, or `nil` when no lines
+    were counted.
+
+  ## Comparing projects
+
+  The score subtracts a fixed amount per finding, so it reaches 0 on a
+  large project and does not compare projects of different size. The
+  `:per_kloc` rates do.
 
   When there are no scanned files (or zero weighted findings)
   the score is `100.0`.
@@ -102,7 +111,8 @@ defmodule CredenceRules.Score do
             boundary: non_neg_integer(),
             advisory: non_neg_integer(),
             weighted_findings: non_neg_integer()
-          }
+          },
+          per_kloc: %{findings: float(), weighted: float()} | nil
         }
 
   defstruct overall: 100.0,
@@ -114,7 +124,8 @@ defmodule CredenceRules.Score do
               boundary: 0,
               advisory: 0,
               weighted_findings: 0
-            }
+            },
+            per_kloc: nil
 
   @default_score_scale 1000
   @default_severity_weights %{high: 5, medium: 2, low: 1}
@@ -148,17 +159,29 @@ defmodule CredenceRules.Score do
     {boundary, advisory} =
       Enum.split_with(issues, fn %{rule: rule} -> not CredenceRules.advisory?(rule) end)
 
+    lines = Enum.sum_by(line_counts, fn {_p, n} -> n end)
+
     %__MODULE__{
       overall: overall,
       by_category: by_category,
       totals: %{
         files: map_size(line_counts),
-        lines: Enum.sum_by(line_counts, fn {_p, n} -> n end),
+        lines: lines,
         issues: length(issues),
         boundary: length(boundary),
         advisory: length(advisory),
         weighted_findings: weighted_overall
-      }
+      },
+      per_kloc: per_kloc(length(issues), weighted_overall, lines)
+    }
+  end
+
+  defp per_kloc(_issues, _weighted, 0), do: nil
+
+  defp per_kloc(issues, weighted, lines) do
+    %{
+      findings: Float.round(issues * 1000 / lines, 1),
+      weighted: Float.round(weighted * 1000 / lines, 1)
     }
   end
 

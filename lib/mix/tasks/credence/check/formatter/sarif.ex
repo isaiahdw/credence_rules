@@ -48,11 +48,22 @@ defmodule Mix.Tasks.Credence.Check.Formatter.Sarif do
           "results" =>
             issues
             |> Enum.sort_by(&{&1.path, &1.line || 0, &1.rule})
-            |> Enum.map(&result(&1, index, baseline_state))
+            |> Enum.map(&result(&1, index, baseline_state)),
+          "properties" => run_properties(report)
         }
       ]
     }) <> "\n"
   end
+
+  defp run_properties(%{score: %{totals: totals, per_kloc: per_kloc}}) do
+    %{
+      "lines" => totals.lines,
+      "findingsPerKloc" => per_kloc && per_kloc.findings,
+      "weightedPerKloc" => per_kloc && per_kloc.weighted
+    }
+  end
+
+  defp run_properties(_report), do: %{}
 
   defp rule_descriptor(rule) do
     %{

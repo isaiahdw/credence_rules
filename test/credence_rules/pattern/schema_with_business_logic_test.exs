@@ -330,6 +330,44 @@ defmodule CredenceRules.Pattern.SchemaWithBusinessLogicTest do
       assert [] = analyze(source)
     end
 
+    test "does not flag interpolation, Base or :crypto in a schema function" do
+      source = ~S"""
+      defmodule MyApp.RecoveryCode do
+        use Ecto.Schema
+
+        embedded_schema do
+          field :code, :string
+        end
+
+        def label(%__MODULE__{code: code}), do: "code #{code}"
+        def generate, do: :crypto.strong_rand_bytes(10) |> Base.hex_encode32(case: :lower)
+      end
+      """
+
+      assert [] = analyze(source)
+
+      {:ok, ast} = Sourceror.parse_string(source)
+      unwrapped = CredenceRules.SourcerorAst.unwrap_literals(ast)
+      assert [] = SchemaWithBusinessLogic.check(unwrapped, source: source)
+    end
+
+    test "flags a schema function that calls another Erlang module" do
+      source = ~S"""
+      defmodule MyApp.Counter do
+        use Ecto.Schema
+
+        embedded_schema do
+          field :name, :string
+        end
+
+        def bump(counter), do: :ets.update_counter(:counters, counter.name, 1)
+      end
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.meta.functions == ["bump/1"]
+    end
+
     test "lists a multi-clause function once" do
       source = ~S"""
       defmodule MyApp.Deployment do

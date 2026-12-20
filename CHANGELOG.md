@@ -49,8 +49,12 @@
   in a function body.
 - The `ai` format carries `locations` (every copy of a duplicate) and
   `do_not` (the rewrite that would only hide the finding).
-- `docs/evaluation.md`: the projects the catalog is measured on and
-  the rates it produces there.
+- Every format reports findings and weighted findings per 1,000
+  lines (`findings_per_kloc` and `weighted_per_kloc` in the `ai` format
+  and `--summary-json`). The Quality Score reaches 0 on a large
+  project; the rates compare projects of different size.
+- `docs/evaluation.md`: the projects the catalog is measured on, the
+  rates it produces there and the hand labels in `eval/labels.json`.
 - Rule authoring: `CredenceRules.AstMatch` (pattern-string matching),
   `@upstream_equivalents` (yield to an upstream rule on the same line)
   and `@supersedes` (replace a more general rule of this catalog on the
@@ -93,6 +97,8 @@
   loops; cycle findings are anchored at the `defmodule` line.
 - `schema_with_business_logic` recognises a schema by its `schema`
   block and flags only functions that call into the application.
+- `repeated_subtree_in_module` reports a duplicate only when a copy
+  spans 3 or more lines (`:min_lines`) or has 30 or more nodes.
 - `genserver_receive_block` flags `receive` only inside GenServer
   callbacks. `module_with_many_use_statements` defaults to 5.
 - `rescue_catch_all` covers a function-level `rescue`;

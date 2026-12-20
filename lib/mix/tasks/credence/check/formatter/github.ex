@@ -153,6 +153,7 @@ defmodule Mix.Tasks.Credence.Check.Formatter.Github do
           "). Score: ",
           format_pct(overall),
           ".",
+          per_kloc_suffix(score.per_kloc),
           baseline_suffix,
           "\n"
         ]
@@ -168,6 +169,7 @@ defmodule Mix.Tasks.Credence.Check.Formatter.Github do
           " advisory). Score: ",
           format_pct(overall),
           ".",
+          per_kloc_suffix(score.per_kloc),
           baseline_suffix,
           "\n"
         ]
@@ -197,6 +199,11 @@ defmodule Mix.Tasks.Credence.Check.Formatter.Github do
     |> String.replace(":", "%3A")
     |> String.replace(",", "%2C")
   end
+
+  defp per_kloc_suffix(nil), do: ""
+
+  defp per_kloc_suffix(%{findings: findings}),
+    do: " #{findings} finding(s) per 1,000 lines."
 
   defp format_pct(value) when is_float(value) do
     :io_lib.format("~.1f%", [value]) |> IO.iodata_to_binary()

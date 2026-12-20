@@ -1,7 +1,3 @@
-# credence-file:repeated_subtree_in_module — this module is an AST pattern
-#   matcher whose check/2 + Macro.prewalk + build_issue shape is the Rule
-#   contract itself, so the structural duplication is inherent to the form
-#   rather than a smell
 defmodule CredenceRules.Pattern.NarratorComment do
   @moduledoc """
   Comment rule: flags inline narration in first-person plural ("we") or

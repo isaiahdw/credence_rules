@@ -80,7 +80,7 @@ defmodule Mix.Tasks.Credence.Check.Formatter.Text do
 
     ═══ Summary ═══
       Files: #{totals.files}    Lines: #{totals.lines}    Quality Score: #{format_pct(overall)}
-      Findings: #{totals.issues} (#{totals.boundary} boundary, #{totals.advisory} advisory) — #{totals.weighted_findings} weighted
+      Findings: #{totals.issues} (#{totals.boundary} boundary, #{totals.advisory} advisory) — #{totals.weighted_findings} weighted#{per_kloc_line(score.per_kloc)}
 
     """
 
@@ -112,6 +112,11 @@ defmodule Mix.Tasks.Credence.Check.Formatter.Text do
 
   defp baseline_summary({:loaded, _path}, new, baselined),
     do: " vs baseline: #{length(new)} new, #{length(baselined)} baselined."
+
+  defp per_kloc_line(nil), do: ""
+
+  defp per_kloc_line(%{findings: findings, weighted: weighted}),
+    do: "\n  Per 1,000 lines: #{findings} findings, #{weighted} weighted"
 
   defp format_pct(value) when is_float(value) do
     :io_lib.format("~5.1f%", [value]) |> IO.iodata_to_binary() |> String.trim_leading()

@@ -88,8 +88,10 @@ defmodule CredenceRules.Pattern.SchemaWithBusinessLogic do
     `def update(settings, attrs)` or `def valid?(settings)`
   - Data-only functions — a function whose every call is to `Kernel`,
     a function of this module, a standard-library data module
-    (`String`, `Enum`, `Map`, `URI`, …) or `Ecto.Query`: an accessor, a
-    formatter, a query builder
+    (`String`, `Enum`, `Map`, `URI`, `Base`, …), an Erlang data module
+    (`:crypto`, `:erlang`, `:math`, `:binary`) or `Ecto.Query`: an
+    accessor, a formatter, a token generator, a query builder. String
+    interpolation counts as `Kernel`
 
   Any other public `def` flags the schema, once per name and arity.
   `defp` (private) functions are allowed regardless — they're internal
@@ -113,11 +115,13 @@ defmodule CredenceRules.Pattern.SchemaWithBusinessLogic do
 
   @pure_modules [
     :Atom,
+    :Base,
     :Date,
     :DateTime,
     :Enum,
     :Float,
     :Integer,
+    :Kernel,
     :Keyword,
     :List,
     :Map,
@@ -129,6 +133,10 @@ defmodule CredenceRules.Pattern.SchemaWithBusinessLogic do
     :Tuple,
     :URI
   ]
+
+  # Modules a call names by a bare atom: `Kernel` as interpolation
+  # expands to it, and Erlang modules that only compute.
+  @pure_atom_modules [Kernel, Access, :crypto, :erlang, :math, :binary]
 
   @hint """
   Move the business logic into the context module:
@@ -256,12 +264,9 @@ defmodule CredenceRules.Pattern.SchemaWithBusinessLogic do
     name in @changeset_api or String.ends_with?(Atom.to_string(name), "changeset")
   end
 
-  # No parameter, or one parameter that matches a struct, and every
-  # call is a `Kernel` one or goes to a pure standard-library data
-  # module.
   # A function that only computes from its arguments or builds a query:
-  # every call is to Kernel, a function of this module, a standard-library
-  # data module or `Ecto.Query`.
+  # every call is to Kernel, a function of this module, a data module of
+  # the standard library or Erlang, or `Ecto.Query`.
   defp data_only?(body) do
     body
     |> TestModule.calls()
@@ -270,6 +275,7 @@ defmodule CredenceRules.Pattern.SchemaWithBusinessLogic do
       %{kind: :local} -> true
       %{kind: :remote, module: [module]} -> module in @pure_modules or module == :Query
       %{kind: :remote, module: [:Ecto, :Query]} -> true
+      %{kind: :remote, module: module} when is_atom(module) -> module in @pure_atom_modules
       _ -> false
     end)
   end

@@ -57,12 +57,14 @@ defmodule CredenceRules.Pattern.RepeatedSubtreeInModule do
   Only the largest enclosing cluster reports — see
   `CredenceRules.AstFragments.drop_subsumed/1`.
 
-  Default size threshold is 16 nodes — higher than the within-function
-  rule because cross-function extraction has a higher activation
-  energy (you're committing to a private function with a name and an
-  interface). Initial floor of 10 surfaced mostly small idioms
-  (`{:error, _} = err -> err`, single-call `Mix.raise`) that recur
-  but don't decompose into a helper.
+  A fragment has at least 16 nodes: a private function has a name and
+  an interface, and smaller idioms (`{:error, _} = err -> err`, a
+  single-call `Mix.raise`) recur without decomposing into one.
+
+  A cluster reports when one of its copies spans at least `:min_lines`
+  lines (default 3) or it has at least 30 nodes. A repeated one- or
+  two-line expression below that size is a call written twice, not a
+  body worth a helper.
 
   The finding is reported at the first copy. The message names the
   functions the copies are in, and `meta.locations` lists every copy
@@ -97,6 +99,11 @@ defmodule CredenceRules.Pattern.RepeatedSubtreeInModule do
 
   @min_nodes 16
 
+  # A cluster this large reports whatever its line span.
+  @large_nodes 30
+
+  @default_min_lines 3
+
   # Function names listed in the message before it truncates.
   @names_limit 4
 
@@ -126,7 +133,17 @@ defmodule CredenceRules.Pattern.RepeatedSubtreeInModule do
     |> Enum.filter(&multi_function?/1)
     |> reject_boilerplate(opts)
     |> AstFragments.drop_subsumed()
+    |> Enum.filter(&substantial?(&1, Keyword.get(opts, :min_lines, @default_min_lines)))
     |> Enum.map(&build_issue(&1, opts))
+  end
+
+  defp substantial?(%{size: size}, _min_lines) when size >= @large_nodes, do: true
+
+  defp substantial?(%{occurrences: occurrences}, min_lines) do
+    Enum.any?(occurrences, fn
+      %{range: {lo, hi}} -> hi - lo + 1 >= min_lines
+      %{range: nil} -> false
+    end)
   end
 
   # Fragments inside each clause body, tagged with the clause's index.

@@ -1,7 +1,6 @@
-# credence-file:iosp_mixed_function,repeated_subtree_in_module — this module is
-#   an AST pattern matcher whose check/2 + Macro.prewalk + build_issue shape is
-#   the Rule contract itself, so the structural duplication is inherent to the
-#   form rather than a smell
+# credence-file:iosp_mixed_function — this module is an AST pattern matcher:
+#   its walk calls into the AST helpers and branches on node shape in the same
+#   function, which is the form a rule takes
 defmodule CredenceRules.Pattern.TaskSupervisorWithoutDownHandling do
   @moduledoc """
   Boundary rule: `Task.Supervisor.async_nolink/2,3` inside a GenServer

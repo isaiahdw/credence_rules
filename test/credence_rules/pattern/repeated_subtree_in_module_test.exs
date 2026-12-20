@@ -193,7 +193,7 @@ defmodule CredenceRules.Pattern.RepeatedSubtreeInModuleTest do
     end
 
     test "flag_logging_idioms: true reports the log shape" do
-      assert [_] = analyze(@logging_branches, flag_logging_idioms: true)
+      assert [_] = analyze(@logging_branches, flag_logging_idioms: true, min_lines: 1)
     end
 
     test "still flags the log shape when it also calls a project module" do
@@ -460,6 +460,50 @@ defmodule CredenceRules.Pattern.RepeatedSubtreeInModuleTest do
 
       assert shifted.meta.line == issue.meta.line + 3
       assert shifted.message == issue.message
+    end
+  end
+
+  describe "check/2 — size floor" do
+    @one_liners ~S"""
+    defmodule Releases do
+      def purge(release) do
+        log(release)
+        Release.delete(release, force: true) |> Repo.delete!() |> Audit.record(:purge, by: :system)
+      end
+
+      def retire(release) do
+        notify(release)
+        Release.delete(release, force: true) |> Repo.delete!() |> Audit.record(:purge, by: :system)
+      end
+    end
+    """
+
+    test "does not flag a one-line expression under 30 nodes written in two functions" do
+      assert [] = analyze(@one_liners)
+    end
+
+    test "min_lines: 1 reports it" do
+      assert [issue] = analyze(@one_liners, min_lines: 1)
+      assert issue.meta.size < 30
+    end
+
+    test "flags a one-line expression of 30 nodes or more" do
+      source = ~S"""
+      defmodule Report do
+        def first(a, b, c) do
+          log(a)
+          Enum.zip([Enum.map(a, &f/1), Enum.map(b, &g/1), Enum.map(c, &h/1)]) |> Enum.map(&Tuple.to_list/1) |> Enum.map(&Enum.sum/1) |> Enum.reject(&(&1 == 0)) |> Enum.sort(:desc) |> Enum.take(10)
+        end
+
+        def second(a, b, c) do
+          warn(a)
+          Enum.zip([Enum.map(a, &f/1), Enum.map(b, &g/1), Enum.map(c, &h/1)]) |> Enum.map(&Tuple.to_list/1) |> Enum.map(&Enum.sum/1) |> Enum.reject(&(&1 == 0)) |> Enum.sort(:desc) |> Enum.take(10)
+        end
+      end
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.meta.size >= 30
     end
   end
 end

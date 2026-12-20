@@ -89,6 +89,7 @@ Every format ends with a Quality Score and per-category breakdown:
 ═══ Summary ═══
   Files: 42    Lines: 5380    Quality Score: 99.3%
   Findings: 3 (1 boundary, 2 advisory) — 7 weighted
+  Per 1,000 lines: 0.6 findings, 1.3 weighted
 
   Concurrency:   100.0%
   Safety:         99.5%
@@ -168,6 +169,15 @@ Missing keys fall back to defaults.
 - **Codebase size** — by design. Adding clean code shouldn't
   inflate the score; adding code with findings shouldn't be
   masked by the volume.
+
+### Comparing projects
+
+The score reaches 0 once a project has `SCALE` weighted findings
+(1,000 by default), so it does not compare projects of different size. Every
+format also reports findings and weighted findings per 1,000 non-empty
+lines (`findings_per_kloc` and `weighted_per_kloc` in the `ai` format
+and `--summary-json`, `properties` of the run in SARIF). Use those to
+compare projects or to follow one project as it grows.
 
 ## Baseline gating
 
@@ -678,6 +688,7 @@ Boundaries against untrusted input and atom-table / GC blowup.
 | `jason_decode_atom_keys` | string keys, or `keys: :atoms!`. Flags `Jason.decode/2`, `Jason.decode!/2`, `Poison.decode/2`, `Poison.decode!/2` with `keys: :atoms`, `:jsx.decode/2` with `labels: :atom` and `:jsone.decode/2` with `keys: :atom`, nested or piped: every key of the input becomes an atom that is never garbage collected. |
 | `atom_interpolation` | confirm the interpolated values are bounded (advisory — `:"a_#{b}"` has no `to_existing_atom` sugar form) |
 | `mix_shell_outside_mix_task` | `Logger.<level>` or caller-injected `notify` callback (Mix is unavailable in releases) |
+| `truthy_guard_non_boolean` | a guard that evaluates to a boolean (`when is_binary(x)`, `when x != nil`). Flags a `when` guard that tests a value for truthiness: a guard matches only on the literal `true`, so a truthy non-boolean never matches. |
 
 ### Configuration
 
@@ -745,6 +756,8 @@ naming, comments, or local readability.
 | `test_name_body_mismatch` | a test name that opens with `raises`, `broadcasts`, `logs` (or `sends`/`receives`/`notifies` with a message noun) over a body with no `assert_raise`/`rescue`, `assert_receive`/`assert_broadcast`/mock expectation, or `capture_log` respectively |
 | `vacuous_test` | a test whose body is literals, `Kernel` operators and standard-library data calls (`assert 1 + 1 == 2`): no application call, local helper, context or message passing |
 | `weak_type_assertion` | `assert is_list(x)`, `assert %{} = x` or `assert x` as the only check a test makes on `x` (assert on the value: equality, a pattern with keys or elements, a size) |
+| `real_external_client_in_test` | a `test` block that calls a real HTTP client (`Req`, `HTTPoison`, `Finch`, `Tesla`, `Mint`, `Hackney`) in a file with no Mox setup |
+| `vague_test_name` | a `test "..."` whose name is too vague to say what is verified (`"works"`, `"it works"`, `"valid"`) |
 
 ### Conventions / naming
 
@@ -781,6 +794,9 @@ the opposite of the Elixir-supervisor model. These rules push back.
 | `false_success_error` | In a function named `validate_*` / `check_*` / `verify_*` / `lint_*` / `valid?`, a `case` or `with ... else` clause `{:error, _} -> :ok` (or `true`, `[]`, `{:ok, literal}`) that matches every error and discards the reason, so each failure is reported as a pass. Skips specific reasons (`{:error, :enoent}`), guarded clauses, bare `:error`, inverted checks (the `:ok` branch returns an error, `false` or raises), and branches that do more than return the literal. |
 | `failure_as_success` | A `catch` clause that matches everything (`_`, a bare variable, `_kind, _reason`) and whose whole body is `:ok`, `true`, `[]`, `%{}` or `{:ok, literal}`: every failure is answered with a success value. Skips `rescue` clauses (see `rescue_catch_all`), clauses that name a kind or value (`:exit, _`), guarded clauses, bodies that log or build a value, `nil` / `:error` bodies, and files under `test/`. |
 | `raise_without_module` | `raise "message"` — becomes a generic `RuntimeError`. Pick a stdlib exception (`ArgumentError`, `KeyError`, …) or a `defexception` in your app so callers can rescue / pattern-match the failure class. Test files and `.exs` scripts are skipped. |
+| `empty_map_pattern_as_shape_claim` | `%{}` in a pattern position where the body assumes keys exist — `%{}` matches every map |
+| `tagged_tuple_elem_access` | `elem(result, 1)` on an `{:ok, value}` / `{:error, reason}` tuple — pattern-match the tag instead |
+| `unsafe_assertive_match_on_fallible_result` | a top-level `{:ok, value} = fallible_call()` — crashes with `MatchError` on `{:error, _}`; use `case` / `with`, or the `!` variant |
 
 ### Idiomaticity (LLM-shape tells)
 
@@ -809,6 +825,14 @@ trinket" shape and points to the native primitive.
 | `truthy_access_reused_in_body` | `if state.socket, do: :socket.close(state.socket)` — gates on an access expression then re-reads it in the body. Bind once with a pattern-matched helper or local `case` (preserving BOTH `nil` and `false` clauses to match `if`'s falsey semantics). Scoped to dot field access + `Map.get`/`Keyword.get` + bracket access; auto-skips `?`-suffix fields and bare variables. |
 | `unaliased_module_use` | Fully-qualified `Some.Long.Module.func/1` used 3+ times in one function body (configurable via `min_count`) |
 | `useless_try` | `try do ... end` with no `rescue`/`catch`/`after` — the `try` does nothing; drop it (let it crash) or use `case` if you wanted to branch |
+| `boolean_case_over_value_case` | `case predicate?(value) do true -> use(value); false -> default end` → `case` on the value itself |
+| `case_arg_could_be_function_clauses` | a function whose whole body is a `case` on one of its arguments → function-head clauses |
+| `cond_shape_checks_should_case` | a `cond` whose branches test the shape of one value (`is_*`, `Map.has_key?`) and then extract from it → `case` with patterns |
+| `list_check_then_head_tail` | a non-empty check followed by `hd/1`, `tl/1`, `List.first/1` or `Enum.at(list, 0)` → `[head \| tail]` pattern |
+| `map_has_key_then_get` | `if Map.has_key?(map, key), do: Map.get(map, key)` → `case map do %{^key => value} -> ...` or `Map.fetch/2` |
+| `match_test_then_extract` | `match?(pattern, value)` followed by extracting the same fields → one `case` that binds them |
+| `nested_ok_error_cases_could_with` | nested `case` chains over `{:ok, _}` / `{:error, _}` → `with` |
+| `nil_check_else_uses_value` | `if is_nil(x)` / `if x == nil` / `if x != nil` with a branch that uses `x` → pattern-match `nil` and the value |
 
 ### Comment & doc quality
 
@@ -850,11 +874,15 @@ modes.
 | `option_branched_function` | `def go(opts \\ []) do case Keyword.get(opts, :mode) do ...` with 3+ branches. Manual dispatch via opts; split into one function per mode. |
 | `boolean_flag_argument` | A function with a boolean flag parameter — a default arg whose default is `true`/`false` (`def render(doc, compact \\ false)`). A boolean usually means the function does two things, and `render(doc, true)` is unreadable. Split into two intention-named, composable functions. Not flagged: a function that returns the parameter itself, a setter named after it (`set_dirty(data, dirty \\ true)`), and test files. Advisory. |
 | `oversized_message_handler_module` | A module with > 20 (configurable via `:max_handlers`) total `handle_info` + `handle_call` + `handle_cast` + `handle_event` clauses. Cross-behaviour cousin of `genserver_handle_call_explosion` — fires on `:gen_statem`, `GenEvent`, and behaviour-implementing modules that the GenServer-gated rule misses. Test modules skipped; honours `:exclude_modules`. |
-| `schema_with_business_logic` | An Ecto schema module (recognised by its `schema` / `embedded_schema` block, also the `typed_*` variants; the `use` line is not consulted) with a public function that calls into the rest of the application (`Repo`, a mailer, another context). Changesets and their wrappers, `new/0,1`, and functions whose every call is to `Kernel`, the module itself, a standard-library data module or `Ecto.Query` (accessors, formatters, query builders) are not flagged; one finding per name and arity. |
+| `schema_with_business_logic` | An Ecto schema module (recognised by its `schema` / `embedded_schema` block, also the `typed_*` variants; the `use` line is not consulted) with a public function that calls into the rest of the application (`Repo`, a mailer, another context). Changesets and their wrappers, `new/0,1`, and functions whose every call is to `Kernel`, the module itself, a standard-library data module (`String`, `Enum`, `Base`, …), an Erlang data module (`:crypto`, `:erlang`, `:math`, `:binary`) or `Ecto.Query` (accessors, formatters, token generators, query builders) are not flagged; one finding per name and arity. |
 | `fat_controller` | Phoenix controllers (`use ...Controller`, `use ..., :controller`) with non-action public defs (arity != 2; arity 3 also counts as an action in a controller that overrides `action/2`). Move helpers into a context — LiveViews, mailers, and tests can reuse them without going through a conn. |
 | `liveview_query_in_mount` | Phoenix LiveView `mount/3` (or `mount/4`) that calls `Repo.*` / HTTP clients / `Oban.insert` without a `connected?(socket)` guard. `mount` fires twice (HTTP render + WebSocket connect); each call runs twice per page view. |
 | `forbidden_module_dependency` | **Opt-in** — declare layer rules as `{source_pattern, target_pattern}` regex pairs in `:forbidden_edges`. The rule flags any time a module matching `source_pattern` references one matching `target_pattern`. Boundary-tier (fails `--strict`) since it's opt-in. |
 | `logger_call_in_mix_task` | `Logger.<level>` call inside a `Mix.Tasks.*` module. Mix tasks should use `Mix.shell().info/error` for user-facing output so tests can swap in `Mix.Shell.Process` / `Mix.Shell.Quiet`. Advisory because long-running production-shaped maintenance tasks may legitimately use Logger for aggregation. |
+| `iosp_normalizer_side_effects` | A function named `normalize_*`, `parse_*`, `to_*`, `from_*`, `cast_*`, `serialize_*`, `deserialize_*` or `format_*` that performs a side effect. The name promises a pure transformation. |
+| `iosp_predicate_side_effects` | A function whose name ends in `?` that performs a side effect (`Repo`, HTTP, `GenServer.call`). Load the data first and decide on it. Process and filesystem probes are exempt. |
+| `liveview_db_calls_outside_mount` | A LiveView or LiveComponent that calls `Repo.*`, an HTTP client or a `Mailer` module directly from a callback or helper. Go through a context function. |
+| `no_internal_module_crossing` (boundary) | A reference to a `*.Internal.*` module from outside its parent context (alias, call, `defdelegate`). The namespace marks a private API; call the context's public functions. |
 
 #### Cross-file architecture rules
 
@@ -899,7 +927,7 @@ largest duplicated fragment at a location is reported.
 | Rule | Catches |
 |------|---------|
 | `repeated_subtree_in_function` | Same normalised AST subtree (≥ 14 nodes) appearing 2+ times in one `def`/`defp` body. Suggests extracting a private helper that takes the varying pieces as args. Dropped by default: pure data literals (lookup-table rows, tuple specs, argument keyword lists — `flag_pure_data_duplicates: true` to report) and logging / CLI scaffolding (`Logger.*`, `Mix.shell().*`, `OptionParser.parse`, `inspect`/`to_string`/`Integer.to_string(_, 16)` shapes with no project-module call — `flag_logging_idioms: true` to report). |
-| `repeated_subtree_in_module` | Same normalised code (≥ 16 nodes) appearing in 2+ distinct functions in one module: a subtree or a run of up to four adjacent statements inside the function bodies, or two multi-clause functions with the same clauses (lookup tables written as clauses — `def code(:low), do: 1` — count as pure data). Suggests extracting a private function. Same pure-data and logging/CLI-scaffolding carve-outs as `repeated_subtree_in_function` (e.g. identical keyword-list arg shapes to a builder call; `Logger` / `Mix.shell()` / `OptionParser.parse` lines shared across functions). |
+| `repeated_subtree_in_module` | Same normalised code (≥ 16 nodes) appearing in 2+ distinct functions in one module, when a copy spans ≥ 3 lines (`:min_lines`) or has ≥ 30 nodes: a subtree or a run of up to four adjacent statements inside the function bodies, or two multi-clause functions with the same clauses (lookup tables written as clauses — `def code(:low), do: 1` — count as pure data). Suggests extracting a private function. Same pure-data and logging/CLI-scaffolding carve-outs as `repeated_subtree_in_function` (e.g. identical keyword-list arg shapes to a builder call; `Logger` / `Mix.shell()` / `OptionParser.parse` lines shared across functions). |
 | `repeated_case_arm_body` | Two or more non-wildcard `case` clauses whose bodies are identical (structure, literals and variables) and whose patterns differ only in literals. Suggests merging with a guard (`x when x in [a, b] -> body`). Not flagged: lookup tables (`:a -> 1; :b -> 2`), arms whose patterns differ in structure, and single-token bodies (`:ok`, a bare variable). |
 | `wildcard_import` | `import Foo` without `:only` / `:except` in a module body or at the top level of a file. Brings every public function into local scope; readers can't tell whether `name(...)` is local, Kernel, or imported. Not flagged: DSL modules written to be imported whole (`Config`, `Bitwise`, `Record`, `Ecto.Query`, `Ecto.Changeset`, `Plug.Conn`, `Phoenix.Component`, `Mox`, the Phoenix/Plug/Swoosh test helpers, everything under `ExUnit`) and imports inside a function body, `test` block or `quote`. |
 | `cross_file_duplicate_block` | Same normalised code (≥ 20 nodes, `:min_nodes`) appearing in 2+ distinct files: a subtree, a multi-clause function with all its clauses, or a run of adjacent statements / definitions up to `:max_window` long (default 4; `1` turns runs off). Cross-file equivalent of `repeated_subtree_in_module`. Higher threshold (cross-file extraction has higher activation energy). A cluster whose every occurrence is in a `*_test.exs` file needs ≥ 60 nodes (`:min_test_nodes`). Language idioms — subtrees that touch only stdlib (`Enum`, `Map`, `Logger`, `Application`, …) + control-flow + literals, with no call into a project module — are dropped (`flag_language_idioms: true` to report them; `extra_stdlib_modules: [...]` to widen stdlib), and so are interface mirrors — a `@callback` and the matching `@spec` (`flag_interface_mirrors: true` to report them). Attaches finding to the lexicographically-smallest path; message names every file the cluster appears in. |
@@ -913,8 +941,12 @@ credence_rules/
 │   ├── credence_rules.ex                          # rules/0, advisory_rules/0
 │   ├── credence_rules/pattern/                    # one module per rule
 │   └── mix/tasks/credence/check.ex                       # `mix credence.check`
-└── test/credence_rules/pattern/                   # one test file per rule
+├── test/credence_rules/pattern/                   # one test file per rule
+└── eval/                                          # corpus, hand labels, `mix credence.eval`
 ```
+
+`mix credence.eval` runs the catalog over real projects and compares
+the result with hand labels. See [docs/evaluation.md](docs/evaluation.md).
 
 ## Adding a rule
 
