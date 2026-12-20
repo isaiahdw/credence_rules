@@ -9,13 +9,22 @@ defmodule CredenceRules.Pattern.BinaryToTermWithoutSafe do
   forges PIDs/refs to spoof intra-cluster messages. The `:safe` option
   rejects the dangerous shapes.
 
-  This rule catches both:
+  This rule catches:
 
   - `:erlang.binary_to_term(bin)` — no opts at all
-  - `:erlang.binary_to_term(bin, opts)` — opts list lacks `:safe`
+  - `:erlang.binary_to_term(bin, opts)` — opts list lacks `:safe`, or
+    is not a literal list
+  - the same calls as a pipe stage (`bin |> :erlang.binary_to_term()`)
+  - a capture (`&:erlang.binary_to_term/1`)
 
-  Aliased `Erlang.binary_to_term/1` and Elixir's `binary_to_term` (none
-  exists at present) would be picked up too if added.
+  ## Not flagged
+
+  - **Test code** — a file under a `test` directory or named
+    `*_test.exs` decodes what the application itself produced.
+  - **Input read from the process environment** — a call whose input
+    expression contains `System.fetch_env!/1`, `System.fetch_env/1` or
+    `System.get_env/1,2`. The environment is set by whoever starts the
+    node.
 
   ## Bad
 
@@ -29,17 +38,30 @@ defmodule CredenceRules.Pattern.BinaryToTermWithoutSafe do
 
   use CredenceRules.Rule
 
+  alias CredenceRules.TestPath
+
+  @env_readers [:fetch_env!, :fetch_env, :get_env]
+
   @impl true
   def priority, do: 480
 
   @impl true
-  def check(ast, _opts) do
+  def check(ast, opts) do
+    if TestPath.test_file?(opts), do: [], else: scan(ast)
+  end
+
+  defp scan(ast) do
     {_ast, issues} =
       Macro.prewalk(ast, [], fn
-        {{:., _, [:erlang, :binary_to_term]}, meta, args} = node, acc ->
-          if safe_opts?(args),
-            do: {node, acc},
-            else: {node, [build_issue(meta, args) | acc]}
+        # A pipe stage: the piped value is the first argument.
+        {:|>, _, [input, {{:., _, [:erlang, :binary_to_term]}, meta, args}]}, acc when is_list(args) ->
+          {input, flag_call(meta, [input | args], acc)}
+
+        {:&, _, [{:/, _, [{{:., _, [:erlang, :binary_to_term]}, meta, _}, arity]}]}, acc ->
+          {[], [build_issue(meta, arity) | acc]}
+
+        {{:., _, [:erlang, :binary_to_term]}, meta, args} = node, acc when is_list(args) ->
+          {node, flag_call(meta, args, acc)}
 
         node, acc ->
           {node, acc}
@@ -48,18 +70,36 @@ defmodule CredenceRules.Pattern.BinaryToTermWithoutSafe do
     Enum.reverse(issues)
   end
 
-  defp safe_opts?([_bin]), do: false
+  defp flag_call(meta, [input | _] = args, acc) do
+    if safe_opts?(args) or from_environment?(input),
+      do: acc,
+      else: [build_issue(meta, length(args)) | acc]
+  end
+
+  defp flag_call(meta, [], acc), do: [build_issue(meta, 0) | acc]
+
   defp safe_opts?([_bin, opts]) when is_list(opts), do: :safe in opts
-  # Non-literal opts list: can't statically verify — be conservative and
-  # treat as unsafe so the rule flags the call site for review.
-  defp safe_opts?([_bin, _opts]), do: false
+  # No opts, or opts that are not a literal list.
   defp safe_opts?(_), do: false
 
-  defp build_issue(meta, args) do
+  defp from_environment?(input) do
+    {_ast, found?} =
+      Macro.prewalk(input, false, fn
+        {{:., _, [{:__aliases__, _, [:System]}, fun]}, _, _} = node, _ when fun in @env_readers ->
+          {node, true}
+
+        node, acc ->
+          {node, acc}
+      end)
+
+    found?
+  end
+
+  defp build_issue(meta, arity) do
     %Issue{
       rule: :binary_to_term_without_safe,
       message:
-        "`:erlang.binary_to_term/#{length(args)}` without `[:safe]` opts is " <>
+        "`:erlang.binary_to_term/#{arity}` without `[:safe]` opts is " <>
           "an RCE / atom-table-exhaustion risk on untrusted input. Pass " <>
           "`[:safe]` (or extend the existing opts list) unless the input " <>
           "is known-trusted (e.g. from your own ETS table).",

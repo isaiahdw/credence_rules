@@ -68,4 +68,41 @@ defmodule CredenceRules.Pattern.QueryInEnumMapTest do
       assert analyze(~S|MyMod.process(ids, fn id -> Repo.get(User, id) end)|) == []
     end
   end
+
+  describe "check/2 — for comprehensions" do
+    test "flags a Repo call in a comprehension body" do
+      source = ~S"""
+      for feed <- feeds do
+        {:ok, feed} = feed |> Feed.changeset(%{active: false}) |> Repo.update()
+        feed
+      end
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.rule == :query_in_enum_map
+      assert issue.meta.line == 1
+      assert issue.message =~ "`for` comprehension body"
+    end
+
+    test "flags the keyword form with a filter" do
+      assert [_] = analyze("for person <- people, person.spam?, do: MyApp.Repo.delete!(person)")
+    end
+
+    test "does NOT flag a Repo call in the generator" do
+      assert [] = analyze("for user <- Repo.all(User), do: user.name")
+    end
+
+    test "does NOT flag a comprehension without a Repo call" do
+      assert [] = analyze("for user <- users, do: String.upcase(user.name)")
+    end
+  end
+
+  describe "check/2 — test files" do
+    test "does NOT flag a loop in a test file" do
+      {:ok, ast} = Code.string_to_quoted("Enum.each(users, fn u -> Repo.insert!(u) end)")
+
+      assert [_] = QueryInEnumMap.check(ast, source_path: "lib/my_app/seeds.ex")
+      assert [] = QueryInEnumMap.check(ast, source_path: "test/my_app/users_test.exs")
+    end
+  end
 end

@@ -112,6 +112,8 @@ defmodule CredenceRules.Pattern.TaggedTupleElemAccess do
     "Macros / metaprogramming code that inspects AST tuples by position. Standalone `elem` calls outside conditional contexts are not flagged."
   ]
 
+  @do_not "Do not bind `elem(result, 0)` to a variable before the test or spell it `Kernel.elem/2`: the tuple is still read by position."
+
   @impl true
   def priority, do: 486
 

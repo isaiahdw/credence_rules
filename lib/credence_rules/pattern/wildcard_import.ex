@@ -16,59 +16,97 @@ defmodule CredenceRules.Pattern.WildcardImport do
       import Logger
       # Is `debug(...)` here `Logger.debug` or a local? Reader can't tell.
 
-      import Ecto.Query
-      # Brings in `from/1`, `from/2`, `where/2`, `select/2`, … all of them.
+      import MyAppWeb.SessionHelpers
+      # Every public function of the helper module, whatever it grows to.
 
   ## Good
 
       import Logger, only: [debug: 1, info: 1, warning: 1]
-      import Ecto.Query, only: [from: 1, from: 2, where: 2]
+      import MyAppWeb.SessionHelpers, only: [current_user: 1]
 
-  ## Allowed
+  ## Detection
 
-  - `import Foo, only: [...]` — explicit name list
-  - `import Foo, only: :functions` / `:macros` — macro/function bulk
-    import is at least documented as such
-  - `import Foo, except: [...]` — narrow exclusions are acceptable for
-    things like macro imports where you want to mask a single name
+  `import Foo` with no `:only` and no `:except`, written as a statement
+  of a module body or at the top level of a file.
 
-  Imports inside a `quote` block (macros) are NOT flagged — the rule
-  there is "what the macro injects," which the author of the caller
-  may not control.
+  ## Not flagged
+
+  - `import Foo, only: [...]`, `only: :functions`, `only: :macros`.
+  - `import Foo, except: [...]`.
+  - Modules that are a DSL, written to be imported whole: `Config`,
+    `Bitwise`, `Record`, `Ecto.Query`, `Ecto.Changeset`, `Plug.Conn`,
+    `Plug.Test`, `Phoenix.Component`, `Phoenix.ConnTest`,
+    `Phoenix.ChannelTest`, `Phoenix.LiveViewTest`, `Mox`, `Mock`,
+    `Swoosh.TestAssertions`, and every module under `ExUnit`.
+    `import Plug.{Conn, Test}` is exempt when every module it names
+    is.
+  - An import inside a function body, a `test` block or any other
+    nested block: it is scoped to that block. This covers imports
+    inside `quote`.
   """
 
   use CredenceRules.Rule
 
+  @do_not "Do not add `except: []` or a token `:except` list: every other function is still imported unnamed."
+
   @impl true
   def priority, do: 350
 
+  @dsl_modules [
+    [:Config],
+    [:Bitwise],
+    [:Record],
+    [:Ecto, :Query],
+    [:Ecto, :Changeset],
+    [:Plug, :Conn],
+    [:Plug, :Test],
+    [:Phoenix, :Component],
+    [:Phoenix, :ConnTest],
+    [:Phoenix, :ChannelTest],
+    [:Phoenix, :LiveViewTest],
+    [:Mox],
+    [:Mock],
+    [:Swoosh, :TestAssertions]
+  ]
+  @dsl_roots [:ExUnit]
+
   @impl true
   def check(ast, _opts) do
-    {_ast, issues} =
-      Macro.prewalk(ast, {[], 0}, fn
-        # Track quote depth so we don't flag imports inside macro
-        # quotation — those are part of the expanded code, not what
-        # the author of the current module is bringing in.
-        {:quote, _, _} = node, {acc, depth} ->
-          {node, {acc, depth + 1}}
-
-        {:import, meta, [_mod]} = node, {acc, 0} ->
-          # `import Foo` — no opts.
-          {node, {[build_issue(meta, :no_opts) | acc], 0}}
-
-        {:import, meta, [_mod, opts]} = node, {acc, 0} when is_list(opts) ->
-          if has_scope?(opts),
-            do: {node, {acc, 0}},
-            else: {node, {[build_issue(meta, :no_scope) | acc], 0}}
-
-        node, state ->
-          {node, state}
-      end)
-
-    issues
-    |> elem(0)
-    |> Enum.reverse()
+    ast
+    |> statements()
+    |> Enum.flat_map(&import_issues/1)
   end
+
+  # The statements of the file's top level and of every module body,
+  # in source order. Nothing below a statement is visited, except the
+  # body of a `defmodule`.
+  defp statements({:__block__, _, statements}), do: Enum.flat_map(statements, &statements/1)
+  defp statements({:defmodule, _, [_name, [{_do, body} | _]]}), do: statements(body)
+  defp statements(statement), do: [statement]
+
+  defp import_issues({:import, meta, [module]}), do: issue_unless_dsl(module, meta, :no_opts)
+
+  defp import_issues({:import, meta, [module, opts]}) when is_list(opts) do
+    if has_scope?(opts), do: [], else: issue_unless_dsl(module, meta, :no_scope)
+  end
+
+  defp import_issues(_statement), do: []
+
+  defp issue_unless_dsl(module, meta, variant) do
+    if module |> modules() |> Enum.all?(&dsl?/1), do: [], else: [build_issue(meta, variant)]
+  end
+
+  # The alias segments of each imported module: one for `import Foo.Bar`,
+  # one per name for `import Foo.{Bar, Baz}`. A computed module gives `[[]]`.
+  defp modules({:__aliases__, _, segments}), do: [segments]
+
+  defp modules({{:., _, [{:__aliases__, _, prefix}, :{}]}, _, names}),
+    do: for({:__aliases__, _, segments} <- names, do: prefix ++ segments)
+
+  defp modules(_module), do: [[]]
+
+  defp dsl?([root | _] = segments), do: root in @dsl_roots or segments in @dsl_modules
+  defp dsl?([]), do: false
 
   # `:only` or `:except` makes the import a documented contract.
   defp has_scope?(opts) do

@@ -123,6 +123,8 @@ defmodule CredenceRules.Pattern.NilCheckElseUsesValue do
     "Nil check that's part of a larger boolean expression (`if is_nil(x) and is_pid(y)`) — too compound to confidently rewrite; not flagged."
   ]
 
+  @do_not "Do not swap to `unless is_nil(x)` or `if !is_nil(x)`: it is still a nil test followed by a separate use."
+
   @impl true
   def priority, do: 491
 

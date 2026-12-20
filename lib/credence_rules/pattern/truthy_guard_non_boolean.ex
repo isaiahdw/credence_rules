@@ -71,7 +71,7 @@ defmodule CredenceRules.Pattern.TruthyGuardNonBoolean do
   ## Detection
 
   Flags `def` / `defp` / `defmacro` / `defmacrop` heads with a
-  `when` guard whose guard expression is a **non-boolean shape**:
+  `when` guard that tests one of these **value reads** for truth:
 
   - **Bare variable**: `when value`
   - **Dot field access**: `when state.flag`, `when conn.assigns.user`
@@ -80,29 +80,20 @@ defmodule CredenceRules.Pattern.TruthyGuardNonBoolean do
   - **`Keyword.get/2,3`**: same
   - **Bracket access**: `when opts[:flag]`
 
-  Compound guards (`when state.flag and is_pid(x)`) are flagged
-  on the non-boolean half if it's the leftmost / sole problem —
-  conservative detection focuses on the obvious cases. Once a
-  guard contains any comparison / boolean predicate / `is_*` /
-  `match?` / boolean operator that's the SOLE guard, it's not
-  flagged.
+  The read is found as the whole guard, as an operand of `and` /
+  `or`, or in any of several `when` clauses on one head
+  (`when is_atom(x) when x`). The first one found is reported.
 
   ## What's NOT flagged
 
-  - `when is_atom(value)`, `when is_pid(x)`, etc. — boolean predicates
+  - Any other call: `is_atom(value)`, a `defguard` of the project
+    (`is_cell(x)`), `Record.is_record(x, :tag)`, `match?/2`. A call in
+    a guard is a guard, and guards return booleans.
   - `when value != nil`, `when x > 0` — comparisons
-  - `when value in [:a, :b, :c]`, `when n in 1..10` — `in` operator (boolean)
-  - `when match?({:ok, _}, result)` — `match?/2` returns boolean
-  - `when not is_nil(value)` — explicit nil check
+  - `when value in [:a, :b, :c]`, `when n in 1..10` — `in` operator
+  - `when not flag` — `not` raises on a non-boolean instead of
+    skipping the clause
   - `when value === true` — explicit boolean compare
-  - Any guard whose top-level operator is a known boolean
-
-  ## Why boundary + severity:high + confidence:high
-
-  This rule catches a real semantic bug — code that compiles
-  without warnings but behaves incorrectly at runtime. The
-  detection is structural and unambiguous. `--strict` should
-  gate on it.
   """
 
   use CredenceRules.Rule
@@ -134,24 +125,10 @@ defmodule CredenceRules.Pattern.TruthyGuardNonBoolean do
   """
 
   @carve_outs [
-    "Guards using `is_*` predicates (`is_atom`, `is_pid`, `is_binary`, ...) — return boolean. Auto-skipped.",
-    "Guards using comparison operators (`>`, `<`, `==`, `===`, `!=`, `!==`, `>=`, `<=`) — return boolean. Auto-skipped.",
-    "Guards using `match?/2` — returns boolean. Auto-skipped.",
-    "Guards using boolean operators (`and`, `or`, `not`) where ALL operands are themselves boolean expressions. Conservative: a compound guard with a non-boolean operand is still flagged."
+    "Any call in the guard other than `Map.get` / `Keyword.get` — `is_*` predicates, project `defguard`s, `match?/2` — returns a boolean. Auto-skipped.",
+    "Guards using comparison operators (`>`, `<`, `==`, `===`, `!=`, `!==`, `>=`, `<=`) or `in` — return boolean. Auto-skipped.",
+    "A field typed `boolean()` read as `when state.flag` is correct as written; the rule cannot see the type."
   ]
-
-  # Known boolean-returning function names allowed bare in guards.
-  # `is_*` are all booleans by convention. Plus explicit boolean
-  # functions that exist in the Kernel guard whitelist.
-  @boolean_kernel_funs ~w(
-    is_atom is_binary is_bitstring is_boolean is_exception
-    is_float is_function is_integer is_list is_map
-    is_map_key is_nil is_number is_pid is_port is_reference
-    is_struct is_tuple
-    not and or
-  )a
-
-  @boolean_comparison_ops ~w(< > <= >= == === != !==)a
 
   @impl true
   def priority, do: 485
@@ -179,60 +156,25 @@ defmodule CredenceRules.Pattern.TruthyGuardNonBoolean do
     Enum.reverse(issues)
   end
 
-  # Returns the offending non-boolean sub-expression, or nil if the
-  # guard is fine.
-  #
-  # Conservative: only inspect the TOP-LEVEL guard expression. If
-  # it's a known boolean shape, accept. Otherwise flag.
-  defp non_boolean_problem(guard) do
-    if boolean_shape?(guard), do: nil, else: extract_non_boolean(guard)
+  # Returns the first value read tested for truth, or nil if the
+  # guard has none.
+  defp non_boolean_problem({op, _, [left, right]}) when op in [:when, :and, :or],
+    do: non_boolean_problem(left) || non_boolean_problem(right)
+
+  defp non_boolean_problem({name, _, ctx} = variable) when is_atom(name) and is_atom(ctx), do: variable
+
+  defp non_boolean_problem({{:., _, [Access, :get]}, _, [_container, _key]} = access), do: access
+
+  defp non_boolean_problem({{:., _, [{:__aliases__, _, [module]}, :get]}, _, args} = call)
+       when module in [:Map, :Keyword] and length(args) in [2, 3],
+       do: call
+
+  # `state.flag`: a field read has no parentheses and no arguments.
+  defp non_boolean_problem({{:., _, [subject, field]}, meta, []} = read) when is_atom(field) do
+    if Keyword.get(meta, :no_parens) == true and not match?({:__aliases__, _, _}, subject), do: read
   end
 
-  # Recognize known-boolean guard shapes.
-  defp boolean_shape?({op, _, _}) when op in @boolean_comparison_ops, do: true
-
-  # `in` operator — Kernel.in/2 returns boolean. Common in guards:
-  # `when level in [:high, :medium, :low]`, `when fun in @list`,
-  # `when length(args) in 1..2`.
-  defp boolean_shape?({:in, _, _}), do: true
-
-  defp boolean_shape?({:not, _, _}), do: true
-
-  defp boolean_shape?({op, _, [left, right]}) when op in [:and, :or] do
-    # Compound is boolean iff BOTH sides are boolean shapes.
-    boolean_shape?(left) and boolean_shape?(right)
-  end
-
-  defp boolean_shape?({:match?, _, _}), do: true
-
-  defp boolean_shape?({fun, _, _}) when fun in @boolean_kernel_funs, do: true
-
-  # Aliased call: `Kernel.is_nil`, `Module.boolean_check?` — boolean
-  # convention. Match trailing `?` suffix and known is_* names.
-  defp boolean_shape?({{:., _, [_module, fun]}, _, _args}) when is_atom(fun) do
-    name = Atom.to_string(fun)
-    fun in @boolean_kernel_funs or String.ends_with?(name, "?")
-  end
-
-  # Bare-atom call (e.g., `:erlang.is_pid/1`).
-  defp boolean_shape?({{:., _, [:erlang, fun]}, _, _}) when fun in @boolean_kernel_funs, do: true
-
-  defp boolean_shape?(true), do: true
-  defp boolean_shape?(false), do: true
-
-  defp boolean_shape?(_), do: false
-
-  # Pick the offending sub-expression for the message.
-  # For compound `and`/`or`, return the non-boolean half.
-  defp extract_non_boolean({op, _, [left, right]}) when op in [:and, :or] do
-    cond do
-      not boolean_shape?(left) -> left
-      not boolean_shape?(right) -> right
-      true -> nil
-    end
-  end
-
-  defp extract_non_boolean(other), do: other
+  defp non_boolean_problem(_), do: nil
 
   defp head_name({:when, _, [inner, _]}), do: head_name(inner)
   defp head_name({name, _, _}) when is_atom(name), do: name

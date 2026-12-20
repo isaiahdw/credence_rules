@@ -1,6 +1,6 @@
 defmodule CredenceRules.Pattern.TryRescueWithSafeAlternative do
   @moduledoc """
-  Safety rule: a `try/rescue` whose body is a single call to a function
+  Safety rule: a `try/rescue` whose body calls a function
   that ships a non-raising sibling (`String.to_integer/1` →
   `Integer.parse/1`, `Jason.decode!/1` → `Jason.decode/1`, `Map.fetch!/2`
   → `Map.fetch/2`, etc.) is an "I don't know Elixir's API" tell.
@@ -23,6 +23,15 @@ defmodule CredenceRules.Pattern.TryRescueWithSafeAlternative do
         _ -> nil
       end
 
+  ## Detection
+
+  Each top-level statement of the `try` body is read, the first match
+  wins. A statement matches when it is a recognised call, written
+  directly, bound (`_ = String.to_integer(value)`), or as the last
+  stage of a pipe (`params |> Map.get("page") |> String.to_integer()`).
+  Calls nested deeper — an argument of another call, a branch of a
+  `case` — are not read.
+
   ## Recognised pairs
 
   | Raising                  | Safe alternative              |
@@ -43,6 +52,8 @@ defmodule CredenceRules.Pattern.TryRescueWithSafeAlternative do
   """
 
   use CredenceRules.Rule
+
+  @do_not "Do not pipe into the raising call or wrap its result in a tuple inside the `try`: the exception is still used for control flow."
 
   alias CredenceRules.AstKeyword
 
@@ -86,19 +97,26 @@ defmodule CredenceRules.Pattern.TryRescueWithSafeAlternative do
   end
 
   defp find_raising(nil), do: nil
-  defp find_raising({:__block__, _, [single]}), do: find_raising(single)
-  defp find_raising({:__block__, _, exprs}), do: find_raising(List.last(exprs))
-  defp find_raising({:=, _, [_lhs, rhs]}), do: find_raising(rhs)
+  defp find_raising({:__block__, _, exprs}), do: Enum.find_value(exprs, &raising_statement/1)
+  defp find_raising(expr), do: raising_statement(expr)
 
-  defp find_raising({{:., _, [{:__aliases__, _, [mod]}, fun]}, _, args})
+  defp raising_statement({:=, _, [_lhs, rhs]}), do: raising_statement(rhs)
+
+  # The last stage of a pipe takes the piped value as its first argument.
+  defp raising_statement({:|>, _, [_lhs, rhs]}), do: raising_call(rhs, 1)
+  defp raising_statement(expr), do: raising_call(expr, 0)
+
+  defp raising_call({{:., _, [{:__aliases__, _, [mod]}, fun]}, _, args}, piped)
        when is_list(args) and is_atom(mod) and is_atom(fun) do
-    case Map.fetch(@raising, {mod, fun, length(args)}) do
-      {:ok, safe} -> {"#{mod}.#{fun}/#{length(args)}", safe}
+    arity = length(args) + piped
+
+    case Map.fetch(@raising, {mod, fun, arity}) do
+      {:ok, safe} -> {"#{mod}.#{fun}/#{arity}", safe}
       :error -> nil
     end
   end
 
-  defp find_raising(_), do: nil
+  defp raising_call(_expr, _piped), do: nil
 
   defp build_issue(meta, raising, safe) do
     %Issue{

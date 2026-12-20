@@ -50,6 +50,8 @@ defmodule CredenceRules.Pattern.EtsExtractThenEnum do
 
   use CredenceRules.Rule
 
+  @do_not "Do not bind the `:ets.tab2list/1` result to a variable first, nest the call, or swap to `:ets.match_object(table, :_)`: the whole table is still copied into the process heap."
+
   @flagged_enum_funs MapSet.new(~w(map filter reject sort sort_by find any? all?
                           group_by reduce flat_map take take_while drop
                           drop_while partition count flat_map_each min_by

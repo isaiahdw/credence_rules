@@ -21,8 +21,9 @@ defmodule CredenceRules.Pattern.DocFalseOnPublicFunctionTest do
       """
 
       issues = analyze(source)
-      assert length(issues) == 2
-      assert Enum.all?(issues, &(&1.rule == :doc_false_on_public_function))
+
+      assert [%{rule: :doc_false_on_public_function}, %{rule: :doc_false_on_public_function}] =
+               issues
     end
 
     test "flags 3 hits when present" do
@@ -157,6 +158,98 @@ defmodule CredenceRules.Pattern.DocFalseOnPublicFunctionTest do
       """
 
       assert [] = analyze(source, min_count: 3)
+    end
+
+    test "does NOT count a function named in an MFA tuple, a remote capture or apply" do
+      source = ~S"""
+      defmodule MyApp.Metrics do
+        def specs do
+          [
+            %{start: {__MODULE__, :start_poller, []}},
+            %{tag_values: &__MODULE__.type_tags/1},
+            %{measure: fn -> apply(__MODULE__, :measure, []) end}
+          ]
+        end
+
+        @doc false
+        def start_poller, do: :ok
+
+        @doc false
+        def type_tags(meta), do: meta
+
+        @doc false
+        def measure, do: :ok
+
+        @doc false
+        def helper, do: :ok
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+
+    test "does NOT count a function another module of the file calls" do
+      source = ~S"""
+      defmodule MyApp.Git do
+        @doc false
+        def git_dir(fs), do: fs.id
+
+        @doc false
+        def key_path(fs), do: fs.key
+      end
+
+      defimpl MyApp.FileSystem, for: MyApp.Git do
+        alias MyApp.Git
+
+        def read(fs), do: File.read(Git.git_dir(fs))
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+
+    test "flags the functions that stay unreferenced" do
+      source = ~S"""
+      defmodule MyApp.Metrics do
+        def specs, do: [%{start: {__MODULE__, :start_poller, []}}]
+
+        @doc false
+        def start_poller, do: :ok
+
+        @doc false
+        def helper, do: :ok
+
+        @doc false
+        def other, do: :ok
+      end
+      """
+
+      assert [first, second] = analyze(source)
+      assert first.meta.name == :helper
+      assert second.meta.name == :other
+    end
+  end
+
+  describe "check/2 — message" do
+    test "states the threshold in use" do
+      source = ~S"""
+      defmodule MyApp.C do
+        @doc false
+        def a, do: :ok
+
+        @doc false
+        def b, do: :ok
+
+        @doc false
+        def c, do: :ok
+      end
+      """
+
+      assert [issue | _] = analyze(source)
+      assert issue.message =~ "at least 2 public"
+
+      assert [issue | _] = analyze(source, min_count: 3)
+      assert issue.message =~ "at least 3 public"
     end
   end
 end

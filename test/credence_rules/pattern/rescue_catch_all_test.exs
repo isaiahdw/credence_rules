@@ -168,4 +168,57 @@ defmodule CredenceRules.Pattern.RescueCatchAllTest do
       assert [_] = analyze(source)
     end
   end
+
+  describe "check/2 — function-level rescue" do
+    test "flags `rescue _` on a def without try" do
+      source = ~S"""
+      defmodule Dns do
+        defp format_ipv6_address(address) do
+          address |> :inet.ntoa() |> to_string()
+        rescue
+          _ -> nil
+        end
+      end
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.meta.line == 5
+    end
+
+    test "flags a bound and dropped exception on a public def" do
+      source = ~S"""
+      def wait_for_passing(fun) do
+        fun.()
+      rescue
+        error -> :retry
+      end
+      """
+
+      assert [_] = analyze(source)
+    end
+
+    test "does NOT flag a typed function-level rescue" do
+      source = ~S"""
+      def parse(input) do
+        String.to_integer(input)
+      rescue
+        e in ArgumentError -> {:error, e}
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+
+    test "does NOT flag a function-level rescue that returns the exception" do
+      source = ~S"""
+      def run(fun) do
+        {:ok, fun.()}
+      rescue
+        error -> {:error, error}
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+  end
 end

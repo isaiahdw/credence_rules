@@ -18,10 +18,9 @@ defmodule CredenceRules.Pattern.OversizedMessageHandlerModuleTest do
 
     handlers =
       1..count
-      |> Enum.map(fn n ->
+      |> Enum.map_join("\n  ", fn n ->
         "def #{handler_name}(#{String.replace(args, "NN", to_string(n))}), do: :ok"
       end)
-      |> Enum.join("\n  ")
 
     "defmodule Bloat do\n  #{handlers}\nend"
   end
@@ -65,8 +64,7 @@ defmodule CredenceRules.Pattern.OversizedMessageHandlerModuleTest do
     test "fires regardless of `use` macro (no GenServer required)" do
       handlers =
         1..25
-        |> Enum.map(fn n -> "def handle_info(#{n}, s), do: s" end)
-        |> Enum.join("\n  ")
+        |> Enum.map_join("\n  ", fn n -> "def handle_info(#{n}, s), do: s" end)
 
       # No `use GenServer`, no `@behaviour` — plain module with handler-named
       # functions. This is the gap the sibling GenServer-only rule misses.
@@ -96,8 +94,7 @@ defmodule CredenceRules.Pattern.OversizedMessageHandlerModuleTest do
     test "ignores ExUnit.Case test modules" do
       handlers =
         1..30
-        |> Enum.map(fn n -> "def handle_info(#{n}, s), do: s" end)
-        |> Enum.join("\n  ")
+        |> Enum.map_join("\n  ", fn n -> "def handle_info(#{n}, s), do: s" end)
 
       source = """
       defmodule MyTest do
@@ -112,8 +109,7 @@ defmodule CredenceRules.Pattern.OversizedMessageHandlerModuleTest do
     test "ignores ExUnit.CaseTemplate modules" do
       handlers =
         1..30
-        |> Enum.map(fn n -> "def handle_call(#{n}, _, s), do: {:reply, s, s}" end)
-        |> Enum.join("\n  ")
+        |> Enum.map_join("\n  ", fn n -> "def handle_call(#{n}, _, s), do: {:reply, s, s}" end)
 
       source = """
       defmodule MyTest.Case do
@@ -136,8 +132,7 @@ defmodule CredenceRules.Pattern.OversizedMessageHandlerModuleTest do
       # `do_thing/2` matches handle_call's arity but isn't a handler name
       handlers =
         1..30
-        |> Enum.map(fn n -> "def do_thing_#{n}(_a, _b), do: :ok" end)
-        |> Enum.join("\n  ")
+        |> Enum.map_join("\n  ", fn n -> "def do_thing_#{n}(_a, _b), do: :ok" end)
 
       source = "defmodule Plain do\n  #{handlers}\nend"
       assert [] = analyze(source)

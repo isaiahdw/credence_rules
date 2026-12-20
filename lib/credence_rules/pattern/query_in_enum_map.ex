@@ -46,6 +46,19 @@ defmodule CredenceRules.Pattern.QueryInEnumMap do
   Captured-form lambdas (`Enum.map(ids, &Repo.get(User, &1))`) are
   also flagged.
 
+  A `for` comprehension whose `do` body contains a `Repo` call is the
+  same pattern and is flagged:
+
+      for feed <- feeds do
+        feed |> Feed.changeset(%{active: false}) |> Repo.update()
+      end
+
+  A `Repo` call in a generator (`for u <- Repo.all(User), …`) runs
+  once and is not flagged.
+
+  Test files are not checked: a test that inserts or reloads a
+  handful of rows in a loop has no N to scale with.
+
   This rule is a tripwire on Ecto-less projects. Worth keeping for
   cross-project portability: if the codebase ever adopts Ecto, the
   rule will catch the first N+1 introduced.
@@ -53,34 +66,56 @@ defmodule CredenceRules.Pattern.QueryInEnumMap do
 
   use CredenceRules.Rule
 
-  @flagged_enum_funs MapSet.new(~w(map each flat_map filter reject find count reduce
-                          partition group_by any? all? count_by min_by max_by)a)
+  @do_not "Do not move the `Repo` call into a helper the lambda calls, or switch the loop to `Stream.map/2`: it is still one query per element."
+
+  alias CredenceRules.{AstKeyword, EnumCall, TestPath}
+
+  @flagged_enum_funs ~w(map each flat_map filter reject find count reduce
+                        partition group_by any? all? count_by min_by max_by)a
 
   @impl true
   def priority, do: 480
 
   @impl true
-  def check(ast, _opts) do
+  def check(ast, opts) do
+    if TestPath.test_file?(opts) do
+      []
+    else
+      # When one line holds several flagged calls, the last of them is
+      # the one reported.
+      (enum_issues(ast) ++ comprehension_issues(ast))
+      |> Enum.reverse()
+      |> Enum.uniq_by(& &1.meta.line)
+      |> Enum.sort_by(& &1.meta.line)
+    end
+  end
+
+  # Covers both `Enum.map(enum, fn -> ... end)` and
+  # `Enum.map(enum, &captured)`.
+  defp enum_issues(ast) do
+    ast
+    |> EnumCall.matching(@flagged_enum_funs, &contains_repo_call?/1)
+    |> Enum.map(fn {fun, meta} -> build_issue(meta, "`Enum.#{fun}` lambda") end)
+  end
+
+  # `for … do body end` with a Repo call in `body`.
+  defp comprehension_issues(ast) do
     {_ast, issues} =
       Macro.prewalk(ast, [], fn
-        # Eager form: Enum.map(enum, fn -> ... end) / Enum.map(enum, &captured)
-        {{:., _, [{:__aliases__, _, [:Enum]}, fun]}, meta, args} = node, acc
-        when is_atom(fun) and is_list(args) ->
-          if MapSet.member?(@flagged_enum_funs, fun) and any_arg_contains_repo_call?(args),
-            do: {node, [build_issue(meta, fun) | acc]},
-            else: {node, acc}
+        {:for, meta, [_ | _] = args} = node, acc ->
+          with blocks when is_list(blocks) <- List.last(args),
+               body when not is_nil(body) <- AstKeyword.get(blocks, :do),
+               true <- contains_repo_call?(body) do
+            {node, [build_issue(meta, "`for` comprehension body") | acc]}
+          else
+            _ -> {node, acc}
+          end
 
         node, acc ->
           {node, acc}
       end)
 
-    issues
-    |> Enum.uniq_by(& &1.meta.line)
-    |> Enum.sort_by(& &1.meta.line)
-  end
-
-  defp any_arg_contains_repo_call?(args) when is_list(args) do
-    Enum.any?(args, &contains_repo_call?/1)
+    Enum.reverse(issues)
   end
 
   defp contains_repo_call?(ast) do
@@ -104,11 +139,11 @@ defmodule CredenceRules.Pattern.QueryInEnumMap do
     found?
   end
 
-  defp build_issue(meta, fun) do
+  defp build_issue(meta, site) do
     %Issue{
       rule: :query_in_enum_map,
       message:
-        "`Enum.#{fun}` lambda calls `Repo.<fun>` — N+1 query pattern. One " <>
+        "#{site} calls `Repo.<fun>` — N+1 query pattern. One " <>
           "DB round trip per element. Batch via `Repo.all(from x in Q, " <>
           "where: x.id in ^ids)` for reads, `Repo.preload/3` for " <>
           "associations, or `Repo.{insert,update,delete}_all/3` for writes.",

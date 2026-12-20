@@ -51,7 +51,7 @@ defmodule CredenceRules.Pattern.MixShellOutsideMixTaskTest do
 
       # Three Mix.shell() inner calls.
       issues = analyze(source)
-      assert length(issues) == 3
+      assert [_, _, _] = issues
     end
 
     test "flags Mix.raise/1" do
@@ -127,6 +127,26 @@ defmodule CredenceRules.Pattern.MixShellOutsideMixTaskTest do
       """
 
       assert [] = analyze(source)
+    end
+
+    test "skips a project definition" do
+      project = ~S"""
+      defmodule MyApp.MixProject do
+        use Mix.Project
+
+        defp check_tool!, do: Mix.raise("tool is missing")
+      end
+      """
+
+      helper = ~S"""
+      defmodule MyApp.Build do
+        def check_tool!, do: Mix.raise("tool is missing")
+      end
+      """
+
+      assert [] = analyze(project)
+      assert [] = analyze(helper, source_path: "apps/my_app/mix.exs")
+      assert [_] = analyze(helper, source_path: "lib/my_app/build.ex")
     end
 
     test "skips ExUnit.CaseTemplate files" do

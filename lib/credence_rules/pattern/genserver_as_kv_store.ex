@@ -74,6 +74,8 @@ defmodule CredenceRules.Pattern.GenserverAsKvStore do
 
   use CredenceRules.Rule
 
+  @do_not "Do not rename the functions (`read`, `write`) or add an unrelated public function: the process is still a key-value store behind a mailbox."
+
   @kv_vocabulary MapSet.new(~w(get put delete fetch fetch! has_key? keys values
                       update update! get_and_update merge take drop pop
                       lookup insert remove all list clear member? size count)a)

@@ -72,9 +72,6 @@ defmodule Mix.Tasks.Credence.Check.Analyser.RuleOptsTest do
     end
 
     test "per-rule opts isolate to that rule (other rules unchanged)" do
-      # Set a config for large_defstruct; check that an unrelated
-      # rule (e.g. iosp_predicate_side_effects) still fires on its
-      # own input.
       Application.put_env(:credence_rules, :rule_opts, %{
         large_defstruct: [scan_min_fields: 99]
       })

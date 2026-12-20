@@ -7,25 +7,27 @@ defmodule CredenceRules.Pattern.UnaliasedModuleUse do
 
   Unlike a "no fully-qualified names anywhere" rule, this only fires on
   dense use *within a single function* — one or two qualified calls is
-  fine, but five `Credo.Code.prewalk` calls in one function body wants
-  `alias Credo.Code`.
+  fine, but five `Ecto.Changeset.put_change` calls in one function body
+  wants `alias Ecto.Changeset`.
 
   ## Bad
 
-      def run(source_file) do
-        Credo.Code.prewalk(source_file, &walk/2, ctx)
-        Credo.Code.remove_metadata(pattern)
-        Credo.Code.remove_metadata(body)
+      def build(user, attrs) do
+        user
+        |> Ecto.Changeset.cast(attrs, [:name])
+        |> Ecto.Changeset.validate_required([:name])
+        |> Ecto.Changeset.put_change(:active, true)
       end
 
   ## Good
 
-      alias Credo.Code
+      alias Ecto.Changeset
 
-      def run(source_file) do
-        Code.prewalk(source_file, &walk/2, ctx)
-        Code.remove_metadata(pattern)
-        Code.remove_metadata(body)
+      def build(user, attrs) do
+        user
+        |> Changeset.cast(attrs, [:name])
+        |> Changeset.validate_required([:name])
+        |> Changeset.put_change(:active, true)
       end
 
   ## Detection
@@ -35,6 +37,14 @@ defmodule CredenceRules.Pattern.UnaliasedModuleUse do
     can't usefully be aliased shorter.
   - Module names that already appear in an `alias` declaration anywhere
     in the file are skipped (we don't want to fight existing aliases).
+  - A module whose alias would take a name already in use is skipped:
+    - its last segment is an Elixir standard library module (`File`,
+      `Path`, `String`, `Enum`, `Map`, `Process`, `System`, `Logger`,
+      `Code`, `Task`, `Registry`, …) — `alias FileSystem.File` would
+      shadow `File` for the rest of the module. `Config` is the one
+      exception: `alias MyApp.Config` is reported.
+    - its last segment is the short name of another alias in the file
+      (`alias MyApp.Podcast` blocks `alias Policies.Admin.Podcast`)
   - Threshold defaults to 3; override via `min_count: N` opt.
 
   Ported from
@@ -45,13 +55,28 @@ defmodule CredenceRules.Pattern.UnaliasedModuleUse do
 
   @default_min_count 3
 
+  # Top-level module names of Elixir and the applications it ships with.
+  # `Config` is left out: it is used through `import Config` in config
+  # scripts, so `alias MyApp.Config` shadows nothing in application code.
+  @stdlib_names [:elixir, :logger, :mix, :ex_unit, :eex, :iex]
+                |> Enum.flat_map(fn app ->
+                  _ = Application.load(app)
+                  Application.spec(app, :modules) || []
+                end)
+                |> Enum.map(&Atom.to_string/1)
+                |> Enum.filter(&String.starts_with?(&1, "Elixir."))
+                |> MapSet.new(&(&1 |> String.split(".") |> Enum.at(1)))
+                |> MapSet.delete("Config")
+
   @impl true
   def priority, do: 200
 
   @impl true
   def check(ast, opts) do
     min_count = Keyword.get(opts, :min_count, @default_min_count)
-    aliased = collect_aliased(ast)
+    aliases = collect_aliases(ast)
+    aliased = MapSet.new(aliases, & &1.name)
+    taken = MapSet.new(aliases, & &1.short)
 
     {_ast, issues} =
       Macro.prewalk(ast, [], fn
@@ -62,20 +87,55 @@ defmodule CredenceRules.Pattern.UnaliasedModuleUse do
           {node, acc}
       end)
 
-    Enum.reverse(issues)
+    issues
+    |> Enum.reject(&name_taken?(&1.meta.name, taken))
+    |> Enum.reverse()
   end
 
-  defp collect_aliased(ast) do
-    {_ast, set} =
-      Macro.prewalk(ast, MapSet.new(), fn
-        {:alias, _, [{:__aliases__, _, parts} | _]} = node, acc when is_list(parts) ->
-          {node, MapSet.put(acc, name_of(parts))}
+  defp name_taken?(name, taken) do
+    short = name |> String.split(".") |> List.last()
+    MapSet.member?(@stdlib_names, short) or MapSet.member?(taken, short)
+  end
+
+  # Every module the file aliases, as `%{name: "A.B.C", short: "C"}`;
+  # `short` is the `as:` name when one is given. `alias A.{B, C}` yields
+  # one entry per member.
+  defp collect_aliases(ast) do
+    {_ast, aliases} =
+      Macro.prewalk(ast, [], fn
+        {:alias, _, [target | rest]} = node, acc ->
+          {node, alias_entries(target, rest) ++ acc}
 
         node, acc ->
           {node, acc}
       end)
 
-    set
+    aliases
+  end
+
+  defp alias_entries({{:., _, [{:__aliases__, _, base}, :{}]}, _, members}, _rest) do
+    for {:__aliases__, _, parts} <- members, entry <- alias_entry(base ++ parts, nil), do: entry
+  end
+
+  defp alias_entries({:__aliases__, _, parts}, rest) do
+    as =
+      case rest do
+        [[{:as, {:__aliases__, _, [short]}}]] -> Atom.to_string(short)
+        _ -> nil
+      end
+
+    alias_entry(parts, as)
+  end
+
+  defp alias_entries(_target, _rest), do: []
+
+  # `alias __MODULE__.Sub` has a non-atom head: it takes the short name
+  # `Sub` but names no module a qualified call could spell out.
+  defp alias_entry(parts, as) do
+    short = as || parts |> List.last() |> Atom.to_string()
+    name = if Enum.all?(parts, &is_atom/1), do: name_of(parts), else: nil
+
+    [%{name: name, short: short}]
   end
 
   # For each fun body, count fully-qualified Mod.Sub.func references

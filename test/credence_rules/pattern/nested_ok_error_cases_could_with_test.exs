@@ -103,6 +103,32 @@ defmodule CredenceRules.Pattern.NestedOkErrorCasesCouldWithTest do
       assert [] = analyze(source)
     end
 
+    test "inner error branch returns another reason" do
+      source = ~S"""
+      case lookup(hash) do
+        {:ok, token} ->
+          case revoke(token) do
+            {:ok, _} -> :ok
+            {:error, _} -> {:error, :revocation_failed}
+          end
+
+        {:error, :not_found} ->
+          {:error, :not_found}
+      end
+      """
+
+      assert [] = analyze(source)
+
+      assert [_] =
+               analyze(
+                 String.replace(
+                   source,
+                   "{:error, _} -> {:error, :revocation_failed}",
+                   "{:error, reason} -> {:error, reason}"
+                 )
+               )
+    end
+
     test "case with patterns other than ok/error" do
       source = ~S"""
       case x do

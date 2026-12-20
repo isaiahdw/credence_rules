@@ -4,7 +4,7 @@ defmodule CredenceRules.Pattern.IospMixedFunction do
   (Ralf Westphal's Flow Design). Every function should be either an
   **Integration** (calls other functions, contains no logic of its
   own) or an **Operation** (contains logic, calls no other functions
-  — just stdlib / Kernel). Never both in one body.
+  — just Kernel). Never both in one body.
 
   The failure mode it catches is the "do-everything" function: fetch
   + validate + transform + decide + persist + format, all in one
@@ -58,9 +58,12 @@ defmodule CredenceRules.Pattern.IospMixedFunction do
 
   Flags a `def` / `defp` body when ALL of:
 
-  1. It contains at least 3 **user-fn calls** (calls into modules
-     starting with a capital letter — `Foo.bar(...)`, `MyMod.f(...)`).
-     Kernel / stdlib calls and local same-module calls don't count.
+  1. It contains at least 3 **module calls** — remote calls on an
+     aliased module: `Foo.bar(...)`, `MyApp.Repo.get(...)`, and also
+     standard library modules (`Enum.map(...)`, `System.get_env(...)`,
+     `Supervisor.start_link(...)`). Erlang module calls
+     (`:ets.lookup(...)`), Kernel calls and local same-module calls
+     don't count.
   2. It contains at least 3 **control-flow constructs** (`if`,
      `unless`, `case`, `cond`). `with` is excluded — it's the
      canonical Integration shape.
@@ -86,14 +89,12 @@ defmodule CredenceRules.Pattern.IospMixedFunction do
   ## Why advisory
 
   Phoenix contexts violate IOSP constantly by design: many context
-  functions legitimately mix `Repo.insert/2` (user-fn call) with a
+  functions legitimately mix `Repo.insert/2` (module call) with a
   `case` on the result and an `if` for some derived rule. The rule
   catches the *severe* cases (`>= 3` of each in one body); it's a
   reviewer hint to ask "is this trying to do too much?" rather than
-  a hard architectural cap. Initial defaults of 2+2 surfaced clean
-  focused functions (e.g. two `Map.get` lookups in two `case`
-  arms) — raised to 3+3 to target the genuine "do-everything"
-  shape.
+  a hard architectural cap. With lower thresholds a clean focused
+  function (two `Map.get` lookups in two `case` arms) is flagged.
 
   Tunable thresholds via opts: `:iosp_min_user_calls` (default 3),
   `:iosp_min_control_flow` (default 3), `:iosp_min_nodes` (default 20),
@@ -130,7 +131,7 @@ defmodule CredenceRules.Pattern.IospMixedFunction do
   Each step is a function call; the `with` chain documents the
   flow without adding logic of its own.
 
-  Operation shape — pure logic, no user-fn calls. Extract the
+  Operation shape — pure logic, no module calls. Extract the
   helpers each `case`/`if` branch needs into named functions and
   call them from the Integration above.
 
@@ -139,11 +140,13 @@ defmodule CredenceRules.Pattern.IospMixedFunction do
   """
 
   @carve_outs [
-    "Phoenix context functions: many legitimately mix Repo.insert/2 (user-fn call) with a case on the result and an if for some derived rule. Rule's defaults (>= 3 calls + >= 3 control-flow + >= 20 nodes) target the severe cases.",
+    "Phoenix context functions: many legitimately mix Repo.insert/2 (module call) with a case on the result and an if for some derived rule. Rule's defaults (>= 3 calls + >= 3 control-flow + >= 20 nodes) target the severe cases.",
     "Inside Mix.Tasks.* modules — orchestration + I/O + a bit of inline logic IS the shape. Auto-skipped.",
     "Flat protocol parsers and sequential init/setup: a single top-level case/with whose arms run steps linearly, or a sequence of setup steps with no nested branching, reads top-to-bottom as the steps. Spared by the effective-nesting-depth gate (default 2); the smell needs control-flow nested inside other control-flow.",
     "Confidence is :medium — heuristic counts. Reviewer: does this body actually do too many concerns, or is the count just structural noise (deep nested case for a small protocol decode)?"
   ]
+
+  @do_not "Do not hide the remote calls behind one-line local wrappers or swap `if`/`case` for `&&`/`||` chains: the function still mixes orchestration with logic."
 
   @default_min_user_calls 3
   @default_min_control_flow 3
@@ -206,17 +209,16 @@ defmodule CredenceRules.Pattern.IospMixedFunction do
       effective_nesting_depth(body) >= thresholds.nesting
   end
 
-  # Walk the body counting user-fn calls and control-flow constructs.
+  # Walk the body counting module calls and control-flow constructs.
   defp analyse(body) do
     {_ast, {calls, cf}} =
       Macro.prewalk(body, {0, 0}, fn
-        # `Foo.bar(args)` — uppercase-aliased remote call.
+        # `Foo.bar(args)` — a remote call on an aliased module.
         {{:., _, [{:__aliases__, _, _segs}, fun]}, _, args} = node, {c, f}
         when is_atom(fun) and is_list(args) ->
           {node, {c + 1, f}}
 
-        # `:foo.bar(args)` — erlang module remote calls don't count as
-        # "user function" — they're stdlib equivalents.
+        # `:foo.bar(args)` — Erlang module calls don't count.
 
         # Control-flow constructs. `with` excluded by design — it's
         # the canonical Integration syntax.
@@ -286,10 +288,10 @@ defmodule CredenceRules.Pattern.IospMixedFunction do
     %Issue{
       rule: :iosp_mixed_function,
       message:
-        "Function mixes Integration and Operation (#{calls} user-fn calls + #{cf} " <>
+        "Function mixes Integration and Operation (#{calls} module calls + #{cf} " <>
           "control-flow constructs). IOSP: a function should either *orchestrate* " <>
           "other functions (no logic of its own — use `with` for the chain) OR " <>
-          "*do the logic* (no further user-fn calls). Split the orchestration into " <>
+          "*do the logic* (no further module calls). Split the orchestration into " <>
           "one function and the logic into separate helpers.",
       meta: %{line: Keyword.get(meta, :line), user_calls: calls, control_flow: cf}
     }

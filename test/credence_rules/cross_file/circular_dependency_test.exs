@@ -76,13 +76,10 @@ defmodule CredenceRules.CrossFile.CircularDependencyTest do
     end
 
     test "facade + grouped-alias children doesn't fabricate a cycle" do
-      # Real-world shape that triggered a false-positive SCC:
       # Discovery facade delegates to + supervises its children;
       # children use `alias Discovery.{...}` for sibling access.
-      # Previously this fabricated a {Discovery, child, child, ...}
-      # SCC because the grouped-alias prefix `Discovery` was
-      # emitted as a phantom edge from each child back to the
-      # facade.
+      # The grouped-alias prefix `Discovery` is not an edge from each
+      # child back to the facade.
       files = [
         file("discovery.ex", ~S"""
         defmodule Discovery do
@@ -125,18 +122,51 @@ defmodule CredenceRules.CrossFile.CircularDependencyTest do
       refute issue.message =~ "more)"
     end
 
-    test "truncates a large cycle, leading with the module count" do
-      # Ring of 10: M0 → M1 → … → M9 → M0. Unbounded, this rendered
-      # every member on one line; a real 142-module cycle came to ~7 KB.
+    test "truncates a long shortest cycle, leading with the module count" do
+      # Ring of 10: M0 → M1 → … → M9 → M0.
       files =
         for i <- 0..9 do
           file("m#{i}.ex", "defmodule M#{i} do\n  def x, do: M#{rem(i + 1, 10)}.x()\nend\n")
         end
 
       assert [issue] = CircularDependency.check(files, [])
-      assert issue.message =~ "10 modules — "
-      assert issue.message =~ "(+4 more)"
+      assert issue.message =~ "10 modules are mutually reachable"
+      assert issue.message =~ "M0 → M1 → M2 → M3 → M4 → M5 → … (+4 more) → M0"
       assert String.length(issue.message) < 600
+    end
+
+    test "names the shortest cycles of a large component" do
+      # Ring of 8 with two chords: M3 → M2 and M6 → M5 close 2-cycles.
+      ring =
+        for i <- 0..7, into: %{} do
+          {i, ["M#{rem(i + 1, 8)}"]}
+        end
+
+      edges = ring |> Map.update!(3, &["M2" | &1]) |> Map.update!(6, &["M5" | &1])
+
+      files =
+        for {i, targets} <- edges do
+          calls = Enum.map_join(targets, "\n", &"  def to_#{String.downcase(&1)}, do: #{&1}.x()")
+          file("m#{i}.ex", "defmodule M#{i} do\n  def x, do: :ok\n#{calls}\nend\n")
+        end
+
+      assert [issue] = CircularDependency.check(files, [])
+      assert issue.meta.shortest_cycles == [["M2", "M3"], ["M5", "M6"], ~w(M0 M1 M2 M3 M4 M5 M6 M7)]
+      assert issue.message =~ "8 modules are mutually reachable"
+      assert issue.message =~ "Shortest cycles: M2 → M3 → M2; M5 → M6 → M5"
+      assert length(issue.meta.cycle) == 8
+    end
+
+    test "anchors the finding at the defmodule line" do
+      files = [
+        file("a.ex", "# header\n\ndefmodule A do\n  def x, do: B.y()\nend\n"),
+        file("b.ex", "defmodule B do\n  def y, do: A.x()\nend\n")
+      ]
+
+      assert [issue] = CircularDependency.check(files, [])
+      assert issue.meta.path == "a.ex"
+      assert issue.meta.line == 3
+      assert issue.meta.shortest_cycles == []
     end
 
     test "keeps the complete cycle in meta for machine consumers" do

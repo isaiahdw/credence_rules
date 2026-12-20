@@ -81,6 +81,11 @@ defmodule CredenceRules.Pattern.IospPredicateSideEffects do
   `Repo` entry and `MyApp.Web.Mailer` matches a `Mailer` entry —
   no need to enumerate every aliased path.
 
+  Elixir standard library entries (`File`, `System`, `IO`, `GenServer`,
+  `Task`, `Process`) match only the module itself. `FileSystem.File.dir?/1`
+  is a different module, and so is `File.dir?/1` in a file that
+  declares `alias MyApp.FileSystem.File`.
+
   ## defguard exemption
 
   `defguard foo?(x) when …` is pure by construction (guards can't
@@ -143,25 +148,33 @@ defmodule CredenceRules.Pattern.IospPredicateSideEffects do
   The exemption is **per-call**, not whole-function. A predicate
   whose body composes an introspection call with another side
   effect — e.g. `Process.alive?(pid) and Repo.exists?(...)` —
-  still fires on the `Repo.exists?` call. Earlier versions
-  applied the exemption to the whole function and silently hid
-  the Repo call alongside the harmless `Process.alive?`. That
-  scope was too generous; the fix is more precise but slightly
-  stricter: composed-liveness shapes that also call
-  `GenServer.call(pid, …)` will now flag the GenServer call.
-  If that's intentional, lift the call into a helper or accept
-  the finding.
+  still fires on the `Repo.exists?` call, and a composed-liveness
+  shape that also calls `GenServer.call(pid, …)` fires on the
+  GenServer call. If that's intentional, lift the call into a helper
+  or accept the finding.
 
-  ## Mix tasks
+  ## Filesystem-probe exemption
+
+  The same reasoning covers read-only questions to the filesystem:
+  `File.exists?/1`, `File.dir?/1`, `File.regular?/1`, `File.stat/1,2`
+  and `File.lstat/1,2`. `writable_dir?(path)` can only be answered by
+  asking, and an answer loaded earlier is stale. These calls do not
+  count; `File.read/1`, `File.ls/1` and every write still do.
+
+  ## Mix tasks and test code
 
   All defs inside `defmodule Mix.Tasks.* do … end` are skipped.
   Mix tasks ARE orchestration + I/O; expecting them to obey IOSP
   separation is the wrong model for CLI entry points.
+
+  Test code is skipped too — a file under a `test` directory or named
+  `*_test.exs`. A test helper such as `verified?(email)` reloads a row
+  on purpose.
   """
 
   use CredenceRules.Rule
 
-  alias CredenceRules.{AstKeyword, IospExemptions}
+  alias CredenceRules.{IospExemptions, IospSideEffects, TestPath}
 
   @hint """
   Two-step fix: lift the side effect into an integration function,
@@ -194,8 +207,12 @@ defmodule CredenceRules.Pattern.IospPredicateSideEffects do
   @carve_outs [
     "Process.alive?/info/whereis, :erlang.is_process_alive, Port.info — per-call exemption (can't be lifted without TOCTOU). The body keeps scanning for other side effects, so predicates that compose introspection with a real side effect still fire on the real one.",
     "Inside Mix.Tasks.* modules — orchestration + I/O IS the point. Rule auto-skips the whole module.",
-    "Composed liveness with a GenServer.call on the same pid — currently flags the GenServer.call (was previously silently exempted). If intentional, lift to a helper or accept the finding."
+    "Composed liveness with a GenServer.call on the same pid flags the GenServer.call. If intentional, lift to a helper or accept the finding.",
+    "File.exists?/dir?/regular?/stat/lstat — read-only filesystem probes, per-call exemption.",
+    "Test code (a `test` directory or `*_test.exs`) is skipped."
   ]
+
+  @do_not "Do not move the call into a helper the predicate calls or reach the module through an alias with another name: the predicate still does I/O on every call."
 
   @default_side_effect_modules ~w(
     Repo Ecto.Repo
@@ -205,6 +222,8 @@ defmodule CredenceRules.Pattern.IospPredicateSideEffects do
     Oban
     Phoenix.PubSub
   )
+
+  @filesystem_probes ~w(exists? dir? regular? stat lstat)a
 
   # Bare-atom Erlang modules — checked separately, since they're
   # parsed as raw atoms rather than `__aliases__` nodes.
@@ -218,133 +237,26 @@ defmodule CredenceRules.Pattern.IospPredicateSideEffects do
     modules = Keyword.get(opts, :side_effect_modules, @default_side_effect_modules)
     erlang = Keyword.get(opts, :side_effect_erlang_atoms, @default_side_effect_erlang_atoms)
 
-    side_effect_alias_tails =
-      modules
-      |> Enum.map(&alias_tail/1)
-      |> MapSet.new()
-
-    erlang_set = MapSet.new(erlang)
-
-    if IospExemptions.mix_task_module?(ast) do
+    if IospExemptions.mix_task_module?(ast) or TestPath.test_file?(opts) do
       []
     else
-      collect_predicates(ast, side_effect_alias_tails, erlang_set)
+      ast
+      |> IospSideEffects.impure_defs(
+        IospSideEffects.targets(modules, erlang),
+        &predicate?/1,
+        &filesystem_probe?/2
+      )
+      |> Enum.map(fn {name, line} -> build_issue(name, line) end)
     end
   end
 
-  defp collect_predicates(ast, side_effect_alias_tails, erlang_set) do
-    {_ast, issues} =
-      Macro.prewalk(ast, [], fn
-        {def_kind, _meta, [head, kw]} = node, acc when def_kind in [:def, :defp] and is_list(kw) ->
-          case predicate_name_and_body(head, kw) do
-            {name, line, body} ->
-              # Per-call exemption: `has_side_effect_call?/3` skips
-              # Process.alive?/info/whereis, :erlang.is_process_alive,
-              # and Port.info calls as it walks, so a predicate that
-              # composes liveness with another side effect (e.g.
-              # `Process.alive?(pid) and Repo.exists?(...)`) still
-              # fires on the Repo call. A whole-function exemption
-              # here would hide the Repo call too, so the gate is
-              # per-call only.
-              if has_side_effect_call?(body, side_effect_alias_tails, erlang_set),
-                do: {node, [build_issue(name, line) | acc]},
-                else: {node, acc}
+  defp filesystem_probe?(segments, fun),
+    do: segments in [[:File], [:"Elixir", :File]] and fun in @filesystem_probes
 
-            :no ->
-              {node, acc}
-          end
-
-        node, acc ->
-          {node, acc}
-      end)
-
-    Enum.reverse(issues)
-  end
-
-  # Extract function name + line + body if this def's head is a
-  # predicate (name ends in `?`). Skip defguards (pure by construction).
-  defp predicate_name_and_body({:when, _, [inner, _guard]}, kw),
-    do: predicate_name_and_body(inner, kw)
-
-  defp predicate_name_and_body({name, meta, params}, kw)
-       when is_atom(name) and is_list(params) do
-    name_str = Atom.to_string(name)
-
-    if String.ends_with?(name_str, "?") do
-      body = AstKeyword.get(kw, :do)
-      {name, Keyword.get(meta, :line), body}
-    else
-      :no
-    end
-  end
-
-  defp predicate_name_and_body(_, _), do: :no
-
-  defp has_side_effect_call?(nil, _alias_tails, _erlang_set), do: false
-
-  defp has_side_effect_call?(body, alias_tails, erlang_set) do
-    {_ast, found?} =
-      Macro.prewalk(body, false, fn
-        _node, true ->
-          {[], true}
-
-        # Aliased call: `Repo.insert(...)`, `MyApp.Repo.get(...)`,
-        # `Phoenix.PubSub.broadcast(...)`. Match on the trailing
-        # alias segment so callers don't have to enumerate every
-        # aliased path. Process / Port introspection calls skip
-        # without short-circuiting — the walk continues looking
-        # for OTHER side effects in the same body.
-        {{:., _, [{:__aliases__, _, segments}, fun]}, _, _} = node, _ ->
-          cond do
-            IospExemptions.introspection_call?(segments, fun) -> {node, false}
-            alias_matches?(segments, alias_tails) -> {node, true}
-            true -> {node, false}
-          end
-
-        # Bare-atom call: `:ets.lookup(...)`, `:persistent_term.put(...)`.
-        # Sourceror wraps bare atoms as `{:__block__, _, [:ets]}` — unwrap.
-        # `:erlang.is_process_alive/1` skips here too (same per-call
-        # exemption shape as the aliased introspection calls).
-        {{:., _, [erl_atom, fun]}, _, _} = node, _ ->
-          cond do
-            IospExemptions.introspection_erlang_call?(erl_atom, fun) -> {node, false}
-            erlang_atom?(erl_atom, erlang_set) -> {node, true}
-            true -> {node, false}
-          end
-
-        node, acc ->
-          {node, acc}
-      end)
-
-    found?
-  end
-
-  # Match a configured side-effect name against an alias's tail.
-  # Single-segment configs (`"Repo"`) match any alias ending in
-  # `Repo`. Multi-segment configs (`"Phoenix.PubSub"`) match aliases
-  # whose tail equals the segment list.
-  defp alias_matches?(segments, alias_tails) do
-    Enum.any?(alias_tails, fn tail ->
-      tail_matches?(segments, tail)
-    end)
-  end
-
-  defp tail_matches?(segments, tail_segments) do
-    seg_len = length(segments)
-    tail_len = length(tail_segments)
-
-    seg_len >= tail_len and
-      Enum.drop(segments, seg_len - tail_len) == tail_segments
-  end
-
-  defp erlang_atom?(atom, set) when is_atom(atom), do: MapSet.member?(set, atom)
-  defp erlang_atom?({:__block__, _, [atom]}, set) when is_atom(atom), do: MapSet.member?(set, atom)
-  defp erlang_atom?(_, _), do: false
-
-  defp alias_tail(name) when is_binary(name) do
-    name
-    |> String.split(".")
-    |> Enum.map(&String.to_atom/1)
+  # A def whose name ends in `?` and whose head has a parameter list.
+  # A zero-arity predicate written without parentheses is not judged.
+  defp predicate?({name, _meta, params}) do
+    is_list(params) and String.ends_with?(Atom.to_string(name), "?")
   end
 
   defp build_issue(name, line) do

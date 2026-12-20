@@ -125,7 +125,39 @@ defmodule CredenceRules.AstClassifyTest do
     end
   end
 
+  describe "lookup_table?/1" do
+    test "true for clauses mapping patterns to data" do
+      assert AstClassify.lookup_table?(q("def code(:low), do: 1\ndef code(:high), do: 2"))
+      assert AstClassify.lookup_table?(q("defp label({:ok, _}), do: {:done, \"ok\"}"))
+    end
+
+    test "true under a Sourceror parse" do
+      assert AstClassify.lookup_table?(
+               Sourceror.parse_string!("def code(:low), do: 1\ndef code(:high), do: 2")
+             )
+    end
+
+    test "false when a clause computes its result" do
+      refute AstClassify.lookup_table?(q("def code(:low), do: 1\ndef code(other), do: lookup(other)"))
+    end
+
+    test "false for a guarded clause" do
+      refute AstClassify.lookup_table?(q("def code(n) when n > 1, do: :many"))
+    end
+
+    test "false for a block that is not definitions" do
+      refute AstClassify.lookup_table?(q("x = 1\n:ok"))
+    end
+  end
+
   describe "boilerplate_duplicate?/2" do
+    test "a lookup table drops by default, kept behind the data flag" do
+      table = q("def code(:low), do: 1\ndef code(:high), do: 2")
+
+      assert AstClassify.boilerplate_duplicate?(table)
+      refute AstClassify.boilerplate_duplicate?(table, flag_pure_data_duplicates: true)
+    end
+
     test "data and logging idioms drop by default, kept behind their flags" do
       data = q("[serial: serial, issuer: dn, subject: dn, not_before: now]")
       log = q(~s|Logger.error("failed: \#{inspect(reason)} ctx=\#{inspect(ctx)}")|)

@@ -1,4 +1,4 @@
-# credence-file:repeated_case_arm_body,repeated_subtree_in_module — this module
+# credence-file:repeated_subtree_in_module — this module
 #   is an AST pattern matcher whose check/2 + Macro.prewalk + build_issue shape
 #   is the Rule contract itself, so the structural duplication is inherent to
 #   the form rather than a smell
@@ -21,34 +21,39 @@ defmodule CredenceRules.Pattern.AlternativeReturnTypes do
     is known good (`{:ok, x} = result; x` for some callers, full tuple
     for others)
 
-  The fix is to **pick one shape** for the function and split into
-  two functions if you need both — typically `foo/N` returning
-  `{:ok, _} | {:error, _}` and `foo!/N` returning the value (raising
-  on the error path).
+  The fix is to **pick one shape** for the function: wrap the naked
+  value (`{:ok, value}`, `{:error, :not_found}` in place of `nil`), or
+  split into `foo/N` returning `{:ok, _} | {:error, _}` and `foo!/N`
+  returning the value and raising on the error path.
 
   ## Detection
 
-  Collects every return-position expression in the function body
-  (last expression, all arm RHSs in `case`/`with`/`if`/`cond`/`try`).
-  Classifies each as:
+  Collects every return-position expression of a clause (last
+  expression, all arm RHSs in `case`/`with`/`if`/`cond`/`try`) and
+  classifies each as:
 
-  - **tagged success** — `{:ok, _}` 2-tuple literal
-  - **naked value** — anything else that isn't an `{:ok, _}` /
-    `{:error, _}` /  bare `:ok` / `:error` atom
+  - **tagged** — a tuple whose first element is `:ok` or `:error`
+    (`{:ok, x}`, `{:error, reason}`, `{:ok, a, b}`), or a bare `:ok` /
+    `:error`
+  - **naked** — `nil`, `true`/`false`, a struct or map literal, a
+    number, string or list literal
+  - **opaque** — everything else: variables, calls, other atoms
+    (`:unchanged`, `:halt`), other tuples (`{reply, state}`,
+    `{:noreply, state}`)
 
-  The function is flagged if **both** classes appear among its
-  returns. The normal `{:ok, _} | {:error, _}` and `:ok | :error`
-  patterns are NOT flagged (both tagged).
+  A clause is flagged when a tagged and a naked return both appear.
+  Opaque returns never count for either side, so `:manage | :view | nil`
+  and `{language, items} | nil` are not flagged.
+
+  The `nil` an `if` without `else` produces is a naked return when the
+  clause also returns an `:ok`/`:error` tuple. Next to a bare `:ok` it
+  is not: that is a side-effecting function whose result is unused.
 
   ## Limitations
 
-  - Function-call returns (`foo(x)`) can't be classified without
-    types — they're treated as opaque and don't push the function
-    into either bucket.
-  - Multi-clause functions are scanned per-clause; mixed returns
-    across clauses also flag.
-  - Nested branches contribute their leaf returns, but if the leaf is
-    a recursive call back into the same function, it's opaque.
+  - Each clause is classified on its own; a function whose clauses
+    disagree with each other is not flagged.
+  - A clause is reported once, at its `def` line.
 
   ## Bad
 
@@ -74,6 +79,8 @@ defmodule CredenceRules.Pattern.AlternativeReturnTypes do
 
   use CredenceRules.Rule
 
+  @do_not "Do not route a return through a variable or a helper call so it reads as opaque: the function still returns two shapes."
+
   @impl true
   def priority, do: 250
 
@@ -83,8 +90,8 @@ defmodule CredenceRules.Pattern.AlternativeReturnTypes do
       Macro.prewalk(ast, [], fn
         {kind, meta, [head, [{:do, body}]]} = node, acc when kind in [:def, :defp] ->
           case classify_function_returns(body) do
-            :mixed -> {node, [build_issue(meta, head) | acc]}
-            _ -> {node, acc}
+            {:mixed, tagged, naked} -> {node, [build_issue(meta, head, tagged, naked) | acc]}
+            :consistent -> {node, acc}
           end
 
         node, acc ->
@@ -96,22 +103,21 @@ defmodule CredenceRules.Pattern.AlternativeReturnTypes do
     |> Enum.sort_by(& &1.meta.line)
   end
 
-  # Walks the function body and collects every "return-position"
-  # expression. Classifies as `:tagged`, `:naked`, or `:opaque`, then
-  # decides whether the mix is anti-pattern-worthy.
+  # `{:mixed, tagged, naked}` with the labels of both sides when the
+  # clause returns tagged and naked shapes, `:consistent` otherwise.
   defp classify_function_returns(body) do
-    tags = collect_return_tags(body)
+    classes = body |> tail_expressions() |> Enum.map(&classify_expr/1)
 
-    if :tagged in tags and :naked in tags, do: :mixed, else: :consistent
-  end
+    tuples = for {:tagged_tuple, label} <- classes, do: label
+    atoms = for {:tagged_atom, label} <- classes, do: label
+    naked = for {:naked, label} <- classes, do: label
+    implicit = for :implicit_nil <- classes, do: "the `nil` of an `if` without `else`"
 
-  # Returns a list of return-class atoms (`:tagged`, `:naked`, `:opaque`)
-  # — one per return-position expression in the body.
-  defp collect_return_tags(body) do
-    body
-    |> tail_expressions()
-    |> Enum.map(&classify_expr/1)
-    |> Enum.reject(&(&1 == :opaque))
+    cond do
+      tuples != [] and naked ++ implicit != [] -> {:mixed, tuples ++ atoms, naked ++ implicit}
+      atoms != [] and naked != [] -> {:mixed, atoms, naked}
+      true -> :consistent
+    end
   end
 
   # Tail expressions: the value(s) that the function ultimately produces.
@@ -176,60 +182,38 @@ defmodule CredenceRules.Pattern.AlternativeReturnTypes do
 
   defp tail_expressions(other), do: [other]
 
-  # Helper: distinguish "no branch" from "branch is literally nil". Without
-  # an `else`, the implicit value of the absent branch is `nil` — and that's
-  # a real return-position value the rule should see.
+  # An absent `else` yields `nil`; it is kept apart from a written
+  # `nil` as `:implicit_nil`.
   defp if_branches(branches) do
-    do_branches =
-      if Keyword.has_key?(branches, :do),
-        do: [Keyword.get(branches, :do)],
-        else: []
+    do_returns = branches |> Keyword.get_values(:do) |> Enum.flat_map(&tail_expressions/1)
 
-    else_branches =
+    else_returns =
       if Keyword.has_key?(branches, :else),
-        do: [Keyword.get(branches, :else)],
-        else: [nil]
+        do: branches |> Keyword.get(:else) |> tail_expressions(),
+        else: [:implicit_nil]
 
-    Enum.flat_map(do_branches ++ else_branches, &tail_expressions/1)
+    do_returns ++ else_returns
   end
 
-  # Any 2-element tuple `{atom, _}` where atom is a non-nil tag —
-  # `{:ok, x}`, `{:error, e}`, `{:noreply, state}`, `{:reply, _, _}`, etc.
-  defp classify_expr({atom, _value}) when is_atom(atom) and not is_nil(atom),
-    do: :tagged
+  defp classify_expr(:implicit_nil), do: :implicit_nil
 
-  # 3+-element tagged tuples: `{:ok, x, y}` / `{:noreply, state, _}` /
-  # `{:stop, reason, reply, state}` etc. parse via the `:{}` AST node.
-  defp classify_expr({:{}, _, [head | _]}) when is_atom(head) and not is_nil(head),
-    do: :tagged
+  defp classify_expr({tag, _value}) when tag in [:ok, :error], do: {:tagged_tuple, "`{#{inspect(tag)}, _}`"}
 
-  # Bare atoms used as control / status sentinels — `:ok`, `:error`,
-  # `:ignore` (GenServer init), `:stop`, `:cont`, `:halt`, custom
-  # success atoms. Exclude `true`/`false` (boolean returns are a
-  # different smell — boolean obsession, not return-shape) and `nil`
-  # (handled above as :naked because it's the silent-failure case).
-  defp classify_expr(atom) when is_atom(atom) and atom not in [nil, true, false],
-    do: :tagged
+  defp classify_expr({:{}, _, [tag | rest]}) when tag in [:ok, :error],
+    do: {:tagged_tuple, "`{#{Enum.join([inspect(tag) | Enum.map(rest, fn _ -> "_" end)], ", ")}}`"}
 
-  # Bare nil — counts as naked (since it's the silent-failure case the
-  # rule warns about).
-  defp classify_expr(nil), do: :naked
-  # Struct literal: `%Foo{…}` → `{:%, _, [alias, map]}`. Naked.
-  defp classify_expr({:%, _, [_alias, _map]}), do: :naked
-  # Map literal: `%{…}` → `{:%{}, _, [...]}`. Naked.
-  defp classify_expr({:%{}, _, _}), do: :naked
-  # Bare variables (and 0-arity local calls — they're ambiguous in AST):
-  # `{name, _, ctx}` where ctx is an atom (a variable context). Opaque —
-  # we can't tell what shape it'll have without types.
-  defp classify_expr({name, _, ctx}) when is_atom(name) and is_atom(ctx), do: :opaque
-  # Function calls: `foo(...)` → `{foo, _, [arg1, ...]}`. Opaque.
-  defp classify_expr({fun, _, args}) when is_atom(fun) and is_list(args), do: :opaque
-  # Remote calls: `Foo.bar(args)` → `{{:., _, _}, _, _}`. Opaque.
-  defp classify_expr({{:., _, _}, _, _}), do: :opaque
-  # Anything else literal (numbers, strings, lists, structs, other atoms) is naked.
-  defp classify_expr(_), do: :naked
+  defp classify_expr(tag) when tag in [:ok, :error], do: {:tagged_atom, "`#{inspect(tag)}`"}
+  defp classify_expr(literal) when literal in [nil, true, false], do: {:naked, "`#{inspect(literal)}`"}
+  defp classify_expr(atom) when is_atom(atom), do: :opaque
+  defp classify_expr({:%, _, [_alias, _map]}), do: {:naked, "a struct"}
+  defp classify_expr({:%{}, _, _}), do: {:naked, "a map"}
+  defp classify_expr(number) when is_number(number), do: {:naked, "a number"}
+  defp classify_expr(string) when is_binary(string), do: {:naked, "a string"}
+  defp classify_expr(list) when is_list(list), do: {:naked, "a list"}
+  # Variables, calls, and tuples with any other first element.
+  defp classify_expr(_), do: :opaque
 
-  defp build_issue(meta, head) do
+  defp build_issue(meta, head, tagged, naked) do
     name_arity =
       case head do
         {:when, _, [{name, _, args}, _]} when is_atom(name) and is_list(args) ->
@@ -249,12 +233,14 @@ defmodule CredenceRules.Pattern.AlternativeReturnTypes do
     %Issue{
       rule: :alternative_return_types,
       message:
-        "`#{name_arity}` mixes tagged-tuple returns (`{:ok, _}`/`{:error, _}`) " <>
-          "with naked-value returns. Callers have to pattern-match both " <>
-          "shapes, and one of them always gets forgotten. Split into " <>
-          "`foo/N` (returns `{:ok, _} | {:error, _}`) and `foo!/N` (returns " <>
-          "the value, raises on the error path).",
+        "`#{name_arity}` returns #{join(tagged)} on some paths and #{join(naked)} on others. " <>
+          "Callers have to pattern-match both shapes, and one of them gets forgotten. " <>
+          "Return one shape: wrap the naked value in a tagged tuple, or split into a " <>
+          "function that returns `{:ok, _} | {:error, _}` and a `!` function that " <>
+          "returns the value and raises on the error path.",
       meta: %{line: Keyword.get(meta, :line)}
     }
   end
+
+  defp join(labels), do: labels |> Enum.uniq() |> Enum.join(" / ")
 end

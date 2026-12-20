@@ -59,6 +59,8 @@ defmodule CredenceRules.Pattern.UnusedEnumOperation do
 
   use CredenceRules.Rule
 
+  @do_not "Do not bind the result to `_` or rewrite the call as a pipe: the computed value is still thrown away."
+
   @flagged_remotes %{
     Enum: ~w(map filter reject reduce flat_map map_join into with_index
              chunk_every dedup dedup_by uniq uniq_by sort sort_by drop

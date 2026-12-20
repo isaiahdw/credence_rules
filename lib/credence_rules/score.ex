@@ -153,7 +153,7 @@ defmodule CredenceRules.Score do
       by_category: by_category,
       totals: %{
         files: map_size(line_counts),
-        lines: Enum.reduce(line_counts, 0, fn {_p, n}, acc -> acc + n end),
+        lines: Enum.sum_by(line_counts, fn {_p, n} -> n end),
         issues: length(issues),
         boundary: length(boundary),
         advisory: length(advisory),
@@ -174,7 +174,7 @@ defmodule CredenceRules.Score do
   end
 
   defp weighted_sum(issues, weights) do
-    Enum.reduce(issues, 0, fn finding, acc -> acc + finding_weight(finding, weights) end)
+    Enum.sum_by(issues, &finding_weight(&1, weights))
   end
 
   defp penalty_score(weighted, scale) when scale > 0 do

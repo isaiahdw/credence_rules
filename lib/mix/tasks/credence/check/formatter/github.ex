@@ -30,15 +30,20 @@ defmodule Mix.Tasks.Credence.Check.Formatter.Github do
   the run's exit-code semantics so reviewers see the gate verdict at
   the top of the Actions log.
 
+  In changed-code mode a second `::notice` states that the findings,
+  score and gate cover changed lines only, and names the base.
+
   Messages are sanitised per GitHub's escape rules (newline → `%0A`,
   carriage return → `%0D`).
   """
+
+  alias Mix.Tasks.Credence.Check.Formatter.Scope
 
   @spec render(map()) :: String.t()
   def render(%{issues: issues, score: score, strict?: strict?} = report) do
     new_issues = Map.get(report, :new_issues, issues)
     baseline_status = Map.get(report, :baseline_status, :no_baseline)
-    new_keys = MapSet.new(new_issues, &issue_key/1)
+    new_keys = MapSet.new(new_issues, &CredenceRules.Finding.key/1)
 
     # Strict-mode thresholds — same defaults as the Mix task so
     # the summary annotation matches the exit-code verdict.
@@ -58,15 +63,8 @@ defmodule Mix.Tasks.Credence.Check.Formatter.Github do
         min_confidence
       )
 
-    IO.iodata_to_binary([finding_lines, summary_line, "\n"])
+    IO.iodata_to_binary([finding_lines, summary_line, Scope.github_line(report), "\n"])
   end
-
-  # Baselined-display key: stable fingerprint, computed on the fly
-  # if absent. Matches Baseline.diff/2 so the "new vs baselined"
-  # demotion can never disagree with the baseline gate's verdict
-  # on the same finding.
-  defp issue_key(%{fingerprint: fp}) when is_binary(fp), do: fp
-  defp issue_key(issue), do: CredenceRules.Finding.fingerprint(issue)
 
   defp annotation_line(
          %{path: path, rule: rule, message: message, line: line} = issue,
@@ -100,7 +98,7 @@ defmodule Mix.Tasks.Credence.Check.Formatter.Github do
     do: severity_level(issue)
 
   defp annotation_level(_rule, issue, new_keys, {:loaded, _path}) do
-    if MapSet.member?(new_keys, issue_key(issue)),
+    if MapSet.member?(new_keys, CredenceRules.Finding.key(issue)),
       do: severity_level(issue),
       else: "notice"
   end

@@ -39,9 +39,18 @@ defmodule CredenceRules.Pattern.NestedCallsShouldPipe do
     `&` captures, comprehensions, and data constructors (`%{}`, `{}`,
     `<<>>`) aren't function-call chains and aren't pipeable.
   - **Definition forms** — `def`, `defmodule`, `defstruct`, `use`, …
+  - **Assertions** — `assert f(g(x))` wraps a two-deep call; `assert`
+    and `refute` do not count as a link in the chain.
   - **Non-first-arg threading** — `g(other, h(x))`. The value is the
     *second* argument, so `|>` can't thread it without `then/2`; that's
     a different (and weaker) rewrite, so it's left alone.
+  - **A call that is a pipe stage** — in `x |> change(merge(f(y), z))`
+    the first written argument of `change` is its second argument. The
+    stage does not count as a link; a chain inside its arguments does.
+  - **Typespecs** — `@spec`, `@type`, `@typep`, `@opaque`, `@callback`
+    and `@macrocallback`: `list(Mod.t())` is a type, not a call.
+  - **Generator clauses** — `x <- gen()` is not a call, so StreamData's
+    `check all(x <- constant(:ok))` is two deep.
 
   ## Why advisory
 
@@ -90,6 +99,8 @@ defmodule CredenceRules.Pattern.NestedCallsShouldPipe do
                   :..//,
                   :|>,
                   :|,
+                  :<-,
+                  :\\,
                   :=,
                   :=~,
                   :"::",
@@ -142,7 +153,10 @@ defmodule CredenceRules.Pattern.NestedCallsShouldPipe do
                   :use,
                   :import,
                   :alias,
-                  :require
+                  :require,
+                  # ExUnit assertions wrap an expression; they are not a pipe stage
+                  :assert,
+                  :refute
                 ])
 
   @hint """
@@ -169,6 +183,8 @@ defmodule CredenceRules.Pattern.NestedCallsShouldPipe do
     "Some three-deep nestings read clearly as-is — reviewer call."
   ]
 
+  @typespec_attributes [:spec, :type, :typep, :opaque, :callback, :macrocallback]
+
   @impl true
   def check(ast, opts) do
     min_depth = Keyword.get(opts, :min_pipe_depth, @default_min_depth)
@@ -179,8 +195,17 @@ defmodule CredenceRules.Pattern.NestedCallsShouldPipe do
         # looks like a call wrapping its value. Strip that phantom layer
         # (descend straight into the value) so a 2-deep attribute value
         # isn't miscounted as a 3-deep chain.
+        {:@, _, [{attr, _, [_type]}]}, acc when attr in @typespec_attributes ->
+          {[], acc}
+
         {:@, _, [{attr, _, [val]}]}, acc when is_atom(attr) ->
-          {val, acc}
+          {[val], acc}
+
+        # A pipe stage takes the piped value as its first argument, so
+        # its written arguments start at the second. Descend into the
+        # arguments without counting the stage itself.
+        {:|>, _, [left, {_callee, _, stage_args}]}, acc when is_list(stage_args) ->
+          {[left | stage_args], acc}
 
         node, acc ->
           if pipeable_call?(node) and chain_depth(node) >= min_depth do

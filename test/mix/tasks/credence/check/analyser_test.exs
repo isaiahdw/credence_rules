@@ -117,6 +117,115 @@ defmodule Mix.Tasks.Credence.Check.AnalyserTest do
     end
   end
 
+  describe "analyse_source/1 — upstream equivalents" do
+    defp rules_for(body) do
+      """
+      defmodule M do
+        #{body}
+      end
+      """
+      |> Analyser.analyse_source()
+      |> Enum.map(& &1.rule)
+    end
+
+    for {ours, upstream, body} <- [
+          {:enum_into_for_map_new, :prefer_map_new, "def f(xs), do: Enum.into(xs, %{})"},
+          {:list_append_in_reduce, :no_list_append_in_reduce,
+           "def f(xs), do: Enum.reduce(xs, [], fn x, acc -> acc ++ [x] end)"},
+          {:string_concat_in_reduce, :no_string_concat_in_loop,
+           ~S|def f(xs), do: Enum.reduce(xs, "", fn x, acc -> acc <> x end)|}
+        ] do
+      test "#{ours} yields to #{upstream} on the same line" do
+        rules = rules_for(unquote(body))
+        assert unquote(upstream) in rules
+        refute unquote(ours) in rules
+      end
+    end
+
+    test "a rule yields to an upstream finding on a later line of the same call" do
+      body = """
+      def f(xs) do
+          Enum.reduce(xs, [], fn x, acc ->
+            acc ++ [x]
+          end)
+        end
+      """
+
+      rules = rules_for(body)
+      assert :no_list_append_in_reduce in rules
+      refute :list_append_in_reduce in rules
+    end
+
+    test "a directive naming our rule covers the upstream finding that replaces it" do
+      body = """
+      # credence:enum_into_for_map_new — keyword input is converted on purpose
+        def f(xs), do: Enum.into(xs, %{})
+      """
+
+      assert rules_for(body) == []
+    end
+
+    test "a rule still reports a shape its upstream equivalent does not match" do
+      assert rules_for(~S|def f(xs), do: Enum.reduce(xs, "", fn x, acc -> x <> acc end)|) ==
+               [:string_concat_in_reduce]
+
+      assert rules_for("def f(xs), do: Enum.into(xs, %{}, fn u -> {u.id, u.name} end)") ==
+               [:enum_into_for_map_new]
+    end
+  end
+
+  describe "analyse_source/1 — superseded rules" do
+    for {specific, general, body} <- [
+          {:stub_function, :raise_without_module, ~S|def f(_x), do: raise("not implemented")|},
+          {:dual_key_access, :non_assertive_map_access, ~S/def f(m), do: m[:email] || m["email"]/}
+        ] do
+      test "#{specific} replaces #{general} on the same line" do
+        rules = rules_for(unquote(body))
+        assert unquote(specific) in rules
+        refute unquote(general) in rules
+      end
+    end
+
+    test "the general rule still reports a line the specific one does not" do
+      assert :raise_without_module in rules_for(~S|def f(x), do: raise("bad input: #{x}")|)
+    end
+
+    test "every superseding rule is at least as severe and as confident as the rules it replaces" do
+      rank = %{low: 0, medium: 1, high: 2}
+
+      for rule <- CredenceRules.rules(), general <- rule.supersedes() do
+        specific = CredenceRules.rule_atom(rule)
+
+        assert rank[CredenceRules.Finding.severity(specific)] >=
+                 rank[CredenceRules.Finding.severity(general)]
+
+        assert rank[CredenceRules.Finding.confidence(specific)] >=
+                 rank[CredenceRules.Finding.confidence(general)]
+
+        assert CredenceRules.advisory?(specific) == CredenceRules.advisory?(general) or
+                 not CredenceRules.advisory?(specific)
+      end
+    end
+  end
+
+  describe "analyse_source/1 — rules that match literals" do
+    # Sourceror wraps literals in `__block__`; these rules match bare
+    # literals and keyword keys, so they depend on the analyser
+    # unwrapping them.
+    for {rule, body} <- [
+          {:string_length_for_emptiness, "def f(s), do: String.length(s) == 0"},
+          {:static_apply, "def f(x), do: apply(String, :upcase, [x])"},
+          {:binary_to_term_without_safe, "def f(bin), do: :erlang.binary_to_term(bin)"},
+          {:non_assertive_map_access, "def f(user), do: user[:email]"},
+          {:dual_key_access, ~S{def f(m), do: m[:email] || m["email"]}},
+          {:if_value_else_nil, "def f(user), do: if(user.name, do: user.name, else: nil)"}
+        ] do
+      test "#{rule} fires through the task's parse" do
+        assert unquote(rule) in rules_for(unquote(body))
+      end
+    end
+  end
+
   describe "analyse/1" do
     @tag :tmp_dir
     test "reads the file from disk and returns {path, issues, line_count}",

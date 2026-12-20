@@ -75,11 +75,11 @@ defmodule CredenceRules.Pattern.BooleanCaseOverValueCaseTest do
       assert [_] = analyze(source)
     end
 
-    test "trailing-? function call (boolean by convention)" do
+    test "trailing-? function of a standard-library module" do
       source = ~S"""
-      case User.active?(user) do
-        true -> render(user)
-        false -> :inactive
+      case String.starts_with?(path, "/") do
+        true -> absolute(path)
+        false -> relative(path)
       end
       """
 
@@ -88,6 +88,26 @@ defmodule CredenceRules.Pattern.BooleanCaseOverValueCaseTest do
   end
 
   describe "check/2 — not flagged" do
+    test "predicate of the application's own" do
+      source = ~S"""
+      case Clients.authenticate?(client, secret) do
+        true -> {:ok, client}
+        false -> {:error, :invalid_client}
+      end
+      """
+
+      assert [] = analyze(source)
+
+      assert [_] =
+               analyze(
+                 String.replace(
+                   source,
+                   "Clients.authenticate?(client, secret)",
+                   "Map.has_key?(client, secret)"
+                 )
+               )
+    end
+
     test "case over a value (already the goal shape)" do
       source = ~S"""
       case result do

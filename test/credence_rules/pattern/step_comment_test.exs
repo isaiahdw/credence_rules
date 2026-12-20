@@ -3,9 +3,9 @@ defmodule CredenceRules.Pattern.StepCommentTest do
 
   alias CredenceRules.Pattern.StepComment
 
-  defp analyze(source) do
+  defp analyze(source, opts \\ []) do
     {:ok, ast} = Code.string_to_quoted(source)
-    StepComment.check(ast, source: source)
+    StepComment.check(ast, [source: source] ++ opts)
   end
 
   describe "check/2 — flagged" do
@@ -68,6 +68,19 @@ defmodule CredenceRules.Pattern.StepCommentTest do
 
     test "ignores indented but non-step comments" do
       assert [] = analyze("  # not a step marker\n:ok")
+    end
+
+    test "ignores wrapped prose that starts with the word step" do
+      assert [] = analyze("# provisioning happens in one\n# step and without touching the provider\n:ok")
+      assert [_] = analyze("# provisioning happens in\n# step 2 of the flow\n:ok")
+    end
+
+    test "ignores step labels in test code" do
+      source = "# Step 1: Visit the verification form\n:ok"
+
+      assert [] = analyze(source, source_path: "test/my_app_web/device_flow_test.exs")
+      assert [] = analyze(source, source_path: "test/support/flow_helpers.ex")
+      assert [_] = analyze(source, source_path: "lib/my_app/device_flow.ex")
     end
   end
 end

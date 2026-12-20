@@ -89,8 +89,7 @@ defmodule CredenceRules.Pattern.SingleStagePipeTest do
 
     test "ignores `f(x) |> g(y)` — function-call LHS is a real first stage" do
       # Two distinct transformations chained via a pipe — the canonical
-      # two-stage pattern. The rule used to fire on this because the LHS
-      # wasn't a `|>`. Tightened to require a bare-value LHS.
+      # two-stage pattern. The rule requires a bare-value LHS.
       assert [] = analyze(":crypto.hash(:sha256, x) |> binary_part(0, 20)")
       assert [] = analyze("f(x) |> g(y)")
       assert [] = analyze("Bitwise.bsr(raw, 24) |> Bitwise.band(0xFF)")

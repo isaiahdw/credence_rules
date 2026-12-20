@@ -39,7 +39,7 @@ defmodule CredenceRules.CrossFile.HubModuleTest do
           end
 
       issues = HubModule.check(files, max_fan_in: 5, max_vocab_loc: 0)
-      assert length(issues) == 2
+      assert [_, _] = issues
     end
   end
 
@@ -153,6 +153,57 @@ defmodule CredenceRules.CrossFile.HubModuleTest do
                  max_vocab_loc: 0,
                  exclude_paths: ["lib/generated/"]
                )
+    end
+  end
+
+  describe "check/2 — hubs by design" do
+    defp hub_with_dependants(path, body) do
+      [
+        file(path, "defmodule Hub do\n#{body}\n  def shared, do: :ok\nend\n")
+        | for n <- ~w(A B C D E F) do
+            file("lib/#{String.downcase(n)}.ex", "defmodule #{n} do\n  def go, do: Hub.shared()\nend\n")
+          end
+      ]
+    end
+
+    test "the same module with no such role is flagged at its defmodule line" do
+      files = hub_with_dependants("lib/hub.ex", "")
+
+      assert [issue] = HubModule.check(files, max_fan_in: 5, max_vocab_loc: 0)
+      assert issue.meta.line == 1
+    end
+
+    for {label, body} <- [
+          {"use Ecto.Schema", "  use Ecto.Schema"},
+          {"a schema block under a project macro",
+           "  use MyApp.Schema\n  schema \"hubs\" do\n    field :name, :string\n  end"},
+          {"an embedded_schema block",
+           "  use MyApp.Schema\n  embedded_schema do\n    field :name, :string\n  end"},
+          {"use ExUnit.CaseTemplate", "  use ExUnit.CaseTemplate"},
+          {"use Phoenix.Endpoint", "  use Phoenix.Endpoint, otp_app: :my_app"},
+          {"use Phoenix.Router", "  use Phoenix.Router"}
+        ] do
+      test "ignores a hub with #{label}" do
+        files = hub_with_dependants("lib/hub.ex", unquote(body))
+
+        assert [] = HubModule.check(files, max_fan_in: 5, max_vocab_loc: 0)
+      end
+    end
+
+    test "ignores a schema block in a Sourceror AST" do
+      source =
+        "defmodule Hub do\n  use MyApp.Schema\n  schema \"hubs\" do\n    field :name, :string\n  end\nend\n"
+
+      [_hub | dependants] = hub_with_dependants("lib/hub.ex", "")
+      files = [{"lib/hub.ex", Sourceror.parse_string!(source)} | dependants]
+
+      assert [] = HubModule.check(files, max_fan_in: 5, max_vocab_loc: 0)
+    end
+
+    test "ignores test support" do
+      files = hub_with_dependants("test/support/hub.ex", "")
+
+      assert [] = HubModule.check(files, max_fan_in: 5, max_vocab_loc: 0)
     end
   end
 end

@@ -1,7 +1,3 @@
-# credence-file:repeated_case_arm_body — this module is an AST pattern matcher
-#   whose check/2 + Macro.prewalk + build_issue shape is the Rule contract
-#   itself, so the structural duplication is inherent to the form rather than a
-#   smell
 defmodule CredenceRules.Pattern.ApplicationGetEnvAtCompileTime do
   @moduledoc """
   Correctness rule: `Application.get_env/2,3` evaluated at module-level
@@ -52,6 +48,8 @@ defmodule CredenceRules.Pattern.ApplicationGetEnvAtCompileTime do
   """
 
   use CredenceRules.Rule
+
+  @do_not "Do not swap to `:application.get_env/2` or read the value through a helper in another module: the attribute still freezes the build-time value."
 
   alias CredenceRules.AstKeyword
 

@@ -97,12 +97,12 @@ defmodule CredenceRulesTest do
 
       # No crash; full list still returned.
       assert is_list(CredenceRules.rules())
-      assert length(CredenceRules.rules()) > 0
+      assert CredenceRules.rules() != []
     end
 
     test "empty disabled list is the default" do
       Application.delete_env(:credence_rules, :disabled_rules)
-      assert length(CredenceRules.rules()) > 0
+      assert CredenceRules.rules() != []
     end
   end
 
@@ -164,6 +164,7 @@ defmodule CredenceRulesTest do
 
   @cross_file_overrides %{
     duplicate_block: :cross_file_duplicate_block,
+    near_duplicate: :cross_file_near_duplicate,
     circular_dependency: :circular_module_dependency
   }
 
@@ -175,9 +176,9 @@ defmodule CredenceRulesTest do
       |> Macro.underscore()
       |> String.to_atom()
 
-    base
-    |> (fn a -> Map.get(@genserver_overrides, a, a) end).()
-    |> (fn a -> Map.get(@cross_file_overrides, a, a) end).()
+    Enum.reduce([@genserver_overrides, @cross_file_overrides], base, fn overrides, atom ->
+      Map.get(overrides, atom, atom)
+    end)
   end
 
   defp reset_disabled(nil), do: Application.delete_env(:credence_rules, :disabled_rules)

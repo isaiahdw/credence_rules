@@ -35,9 +35,12 @@ defmodule CredenceRules.Pattern.ObviousComment do
   2. Body length < 60 chars.
   3. No digits (`0..9`) in body.
   4. No technical-detail vocabulary (`timeout`, `blocking`, `because`,
-     `since`, `O(`, `N+1`, `concurrent`, `idempotent`, `workaround`, …).
+     `since`, `so`, `O(`, `N+1`, `concurrent`, `idempotent`, `workaround`, …).
   5. Not a keeper keyword (TODO/FIXME/…) or tool pragma.
-  6. Not inside a `\"""...\"""` heredoc — `#` characters inside a
+  6. No comment on the line before or after. The first line of a
+     multi-line comment reads like a label, and the lines after it
+     carry the detail.
+  7. Not inside a `\"""...\"""` heredoc — `#` characters inside a
      `@doc`/`@moduledoc`/`@typedoc` example block are documentation
      labels for readers, not source comments.
 
@@ -46,6 +49,8 @@ defmodule CredenceRules.Pattern.ObviousComment do
   """
 
   use CredenceRules.Rule
+
+  @do_not "Do not reword the comment (lowercase verb, synonym, dropped article, padding): it still restates the next line."
 
   @obvious_verbs ~w(
     Fetch Get Create Build Update Delete Remove Set Parse Convert Validate
@@ -68,8 +73,7 @@ defmodule CredenceRules.Pattern.ObviousComment do
                             "due to",
                             "N+1",
                             "O(",
-                            "so that",
-                            "so we",
+                            " so ",
                             "in order",
                             "by hand",
                             "can't",
@@ -85,14 +89,19 @@ defmodule CredenceRules.Pattern.ObviousComment do
 
   @impl true
   def check(_ast, opts) do
-    source = Keyword.get(opts, :source, "")
+    comments = opts |> Keyword.get(:source, "") |> CredenceRules.CommentScan.extract()
+    comment_lines = MapSet.new(comments, & &1.line)
 
-    source
-    |> CredenceRules.CommentScan.extract()
-    |> Enum.flat_map(fn %{line: line_no, body: body} ->
-      if obvious?(body), do: [build_issue(line_no, body)], else: []
+    Enum.flat_map(comments, fn %{line: line_no, body: body} ->
+      if obvious?(body) and not multi_line?(comment_lines, line_no),
+        do: [build_issue(line_no, body)],
+        else: []
     end)
   end
+
+  # True if the comment has another comment directly above or below.
+  defp multi_line?(comment_lines, line_no),
+    do: MapSet.member?(comment_lines, line_no - 1) or MapSet.member?(comment_lines, line_no + 1)
 
   defp obvious?(body) do
     with true <- String.length(body) < @max_length,

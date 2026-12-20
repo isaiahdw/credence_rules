@@ -76,6 +76,8 @@ defmodule CredenceRules.Pattern.SingleStagePipe do
     "0-arity remote calls: `DateTime.utc_now() |> DateTime.to_iso8601()` — also not flagged; LHS is a function call."
   ]
 
+  @do_not "Do not add a no-op stage such as `then(& &1)` to pad the pipe: it is still one function call."
+
   @impl true
   def priority, do: 350
 

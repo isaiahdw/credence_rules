@@ -6,9 +6,9 @@ defmodule CredenceRules.Pattern.DocFalseOnPublicFunction do
   without committing to `defp`."
 
   A single `@doc false` on a deliberately-internal public function is
-  fine (that's what it's for). But sprayed across 3+ public functions
-  it usually means *those functions should be `defp`* or *those
-  functions should actually be documented*.
+  fine (that's what it's for). Two or more in one file usually means
+  *those functions should be `defp`* or *those functions should
+  actually be documented*.
 
   ## Bad
 
@@ -32,15 +32,25 @@ defmodule CredenceRules.Pattern.DocFalseOnPublicFunction do
 
   ## Detection
 
-  Fires once per `@doc false` `def` (after threshold) in the module.
-  OTP callbacks (`init`, `handle_call`, `handle_cast`, `handle_info`,
-  `handle_continue`, `terminate`, `code_change`, `format_status`,
-  `child_spec`, `start_link`) and dunder functions (`__using__`,
-  `__before_compile__`, `__after_compile__`, …) are exempt — those
-  defs SHOULD carry `@doc false`.
+  Fires once per `@doc false` `def` when a file has at least
+  `:min_count` of them (default 2; override via opts: `min_count: 3`).
 
-  Threshold defaults to 2 hits per module. Override via opts:
-  `min_count: 3`.
+  These do not count, because they have to be public or are meant to
+  carry `@doc false`:
+
+  - OTP callbacks (`init`, `handle_call`, `handle_cast`, `handle_info`,
+    `handle_continue`, `terminate`, `code_change`, `format_status`,
+    `child_spec`, `start_link`) and any `def` under `@impl true`
+  - dunder functions (`__using__`, `__before_compile__`,
+    `__after_compile__`, …)
+  - a function the same file refers to by name in a form that only
+    works on a public function:
+    - an MFA tuple — `{__MODULE__, :endpoint_start, [start]}`
+    - a remote capture or call — `&__MODULE__.type_tags/1`,
+      `Git.git_dir(file_system)`
+    - `apply(mod, :name, args)`
+
+  A function another file calls is not visible to this rule.
 
   Ported from
   [`ExSlop.Check.Readability.DocFalseOnPublicFunction`](https://hex.pm/packages/ex_slop).
@@ -63,14 +73,41 @@ defmodule CredenceRules.Pattern.DocFalseOnPublicFunction do
   def check(ast, opts) do
     min_count = Keyword.get(opts, :min_count, @default_min_count)
 
+    referenced = referenced_names(ast)
+
     {_ast, {hits, _pending}} =
       Macro.prewalk(ast, {[], false}, fn node, acc -> walk(node, acc) end)
 
+    hits = Enum.reject(hits, fn {_meta, name} -> MapSet.member?(referenced, name) end)
+
     if length(hits) >= min_count do
-      hits |> Enum.reverse() |> Enum.map(fn {meta, name} -> build_issue(meta, name) end)
+      hits |> Enum.reverse() |> Enum.map(fn {meta, name} -> build_issue(meta, name, min_count) end)
     else
       []
     end
+  end
+
+  # Function names the file refers to as a public function: the
+  # function of an MFA tuple, of a remote call or capture on a module,
+  # or of an `apply/3`.
+  defp referenced_names(ast) do
+    {_ast, names} =
+      Macro.prewalk(ast, MapSet.new(), fn
+        {:{}, _, [_module, name, _args]} = node, acc when is_atom(name) ->
+          {node, MapSet.put(acc, name)}
+
+        {:apply, _, [_module, name, _args]} = node, acc when is_atom(name) ->
+          {node, MapSet.put(acc, name)}
+
+        {{:., _, [{module, _, _}, name]}, _, _} = node, acc
+        when module in [:__MODULE__, :__aliases__] and is_atom(name) ->
+          {node, MapSet.put(acc, name)}
+
+        node, acc ->
+          {node, acc}
+      end)
+
+    names
   end
 
   # @doc false → arm the "next public def is suspicious" flag
@@ -114,11 +151,11 @@ defmodule CredenceRules.Pattern.DocFalseOnPublicFunction do
 
   defp exempt?(name), do: name in @otp_callbacks or name in @dunder_functions
 
-  defp build_issue(meta, name) do
+  defp build_issue(meta, name, min_count) do
     %Issue{
       rule: :doc_false_on_public_function,
       message:
-        "`@doc false` on public `def #{name}/_` — at least #{@default_min_count} public " <>
+        "`@doc false` on public `def #{name}/_` — at least #{min_count} public " <>
           "functions in this module are hidden this way. Make these `defp` if they're " <>
           "internal, or write a real `@doc` if they're public API.",
       meta: %{line: Keyword.get(meta, :line), name: name}

@@ -47,6 +47,8 @@ defmodule CredenceRules.Pattern.UselessTry do
 
   use CredenceRules.Rule
 
+  @do_not "Do not add an empty `after` or a `rescue` that only reraises: the `try` still handles nothing."
+
   alias CredenceRules.AstKeyword
 
   @impl true

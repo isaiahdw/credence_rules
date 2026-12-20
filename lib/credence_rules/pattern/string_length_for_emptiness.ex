@@ -26,6 +26,8 @@ defmodule CredenceRules.Pattern.StringLengthForEmptiness do
 
   use CredenceRules.Rule
 
+  @do_not "Do not compare against `1` (`String.length(s) < 1`) or bind the length to a variable first: the whole string is still walked."
+
   @comparison_ops [:==, :!=, :>, :<, :>=, :<=]
 
   @impl true

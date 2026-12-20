@@ -32,6 +32,30 @@ defmodule CredenceRules.Pattern.AtomInterpolation do
       # Or resolve against atoms that already exist.
       def key(type), do: String.to_existing_atom("handler_#{type}")
 
+  ## Not flagged
+
+  - **Compile-time atoms**: an interpolation in a module body outside
+    any function (an attribute, a module-level `for`, the head of a
+    generated `def`) or inside `unquote/1`. The set is fixed when the
+    module compiles.
+  - **Test files**: a file under a `test` directory, a `*_test.exs`
+    file, or a module that uses `ExUnit.Case`.
+  - **Scripts**: an `.exs` file outside `lib` (a release boot script).
+    It runs once.
+  - **Node names**: literal text containing `@`, as in
+    `:"#{name}@#{host}"`. A node name has to be an atom.
+  - **Bounded values**: every interpolated value is a variable that
+    - a surrounding guard or condition tests with `in` (a `when` guard
+      on the function head or on a `case` / `fn` clause, a `cond`
+      clause, the `if` whose `do` block holds the atom, a `for`
+      filter);
+    - iterates a literal list, a `~w` sigil, a literal range or a
+      module attribute, in a `for` generator or an `Enum` function;
+    - is matched from an `Enum` or `List` call on such a collection
+      earlier in the same block (`color = Enum.at(@colors, n)`); or
+    - is a parameter of the enclosing `defp`, whose callers are in the
+      same module.
+
   ## Relationship to `string_to_atom_unsafe`
 
   Elixir lowers `:"a_#{b}"` to `:erlang.binary_to_atom(<<…>>, :utf8)`,
@@ -44,6 +68,8 @@ defmodule CredenceRules.Pattern.AtomInterpolation do
   """
 
   use CredenceRules.Rule
+
+  alias CredenceRules.{AtomSource, TestPath}
 
   @severity :low
   @confidence :high
@@ -58,28 +84,48 @@ defmodule CredenceRules.Pattern.AtomInterpolation do
 
   @carve_outs [
     "Process / supervision-tree names derived from a caller-supplied module name",
-    "Keys iterated from a compile-time module attribute or literal list",
-    "Test fixtures generating per-case names"
+    "A value that a public function receives from callers that pass a fixed set of atoms",
+    "A value validated against an allowlist in another function"
   ]
+
+  @do_not "Do not swap to `String.to_atom/1`, `List.to_atom/1` or `Module.concat/2`: a new atom is still minted per distinct value."
 
   @impl true
   def priority, do: 200
 
   @impl true
-  def check(ast, _opts) do
-    {_ast, issues} =
-      Macro.prewalk(ast, [], fn
-        {{:., _, [:erlang, :binary_to_atom]}, meta, [arg | _]} = node, acc ->
-          if interpolated_binary?(arg),
-            do: {node, [build_issue(meta) | acc]},
-            else: {node, acc}
-
-        node, acc ->
-          {node, acc}
-      end)
-
-    Enum.reverse(issues)
+  def check(ast, opts) do
+    if TestPath.test_code?(ast, opts) or script?(opts) do
+      []
+    else
+      for {{_callee, meta, [arg | _]}, context} <- AtomSource.sites(ast, &interpolated_atom?/1),
+          not context.compile_time?,
+          not String.contains?(AtomSource.literal_text(arg), "@"),
+          not AtomSource.interpolates_only?(arg, internal_names(context)),
+          do: build_issue(meta)
+    end
   end
+
+  defp interpolated_atom?({{:., _, [:erlang, :binary_to_atom]}, _meta, [arg | _]}),
+    do: interpolated_binary?(arg)
+
+  defp interpolated_atom?(_node), do: false
+
+  defp script?(opts) do
+    case Keyword.get(opts, :source_path) do
+      path when is_binary(path) -> String.ends_with?(path, ".exs") and "lib" not in Path.split(path)
+      _ -> false
+    end
+  end
+
+  @doc """
+  Returns the variables of an `AtomSource` context whose value comes
+  from inside the module: the bounded ones, and the parameters of a
+  private function.
+  """
+  @spec internal_names(AtomSource.context()) :: MapSet.t(atom())
+  def internal_names(%{function: :defp} = context), do: MapSet.union(context.bounded, context.params)
+  def internal_names(context), do: context.bounded
 
   @doc ~S"""
   True if `node` is the binary literal Elixir builds for an

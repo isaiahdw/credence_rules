@@ -70,6 +70,8 @@ defmodule CredenceRules.Pattern.VagueTestName do
 
   use CredenceRules.Rule
 
+  @do_not "Do not pad the name with filler (`it works correctly`, `basic test case`): it still does not say what is verified."
+
   # Each regex is anchored — only matches names that are ENTIRELY
   # a vague phrase. Adding any descriptive text past the cliche
   # passes the rule.

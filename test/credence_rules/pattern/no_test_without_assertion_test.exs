@@ -98,6 +98,38 @@ defmodule CredenceRules.Pattern.NoTestWithoutAssertionTest do
       assert analyze(source) == []
     end
 
+    test "does not flag a test that calls a local helper that asserts" do
+      source = ~S"""
+      defmodule MyApp.ScanTest do
+        use ExUnit.Case
+
+        defmacrop same_tokens!(string) do
+          quote bind_quoted: [string: string] do
+            assert MyApp.Scan.string(string) == :erl_scan.string(string)
+          end
+        end
+
+        defp check(string), do: same_tokens!(string)
+        defp build(string), do: MyApp.Scan.string(string)
+
+        test "through a macro" do
+          same_tokens!(~c"{}.")
+        end
+
+        test "through a function that calls the macro" do
+          check(~c"{}.")
+        end
+
+        test "through a helper with no assertion" do
+          build(~c"{}.")
+        end
+      end
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.message =~ "through a helper with no assertion"
+    end
+
     test "honors :extra_assertion_macros option" do
       source = ~S"""
       defmodule MyTest do
@@ -136,8 +168,7 @@ defmodule CredenceRules.Pattern.NoTestWithoutAssertionTest do
       """
 
       issues = analyze(source)
-      assert length(issues) == 2
-      assert Enum.all?(issues, &(&1.rule == :no_test_without_assertion))
+      assert [%{rule: :no_test_without_assertion}, %{rule: :no_test_without_assertion}] = issues
     end
 
     test "ignores nested-test-like names that aren't `test`" do

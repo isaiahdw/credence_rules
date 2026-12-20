@@ -36,34 +36,43 @@ defmodule CredenceRules.Pattern.UnsafeAssertiveMatchOnFallibleResult do
         {:ok, user}
       end
 
-  ## When the assertive match IS intentional
+  Or, when a crash is the intended outcome, call the bang variant,
+  which raises an error that names the cause:
 
-  Several legitimate uses — the rule's carve-outs:
-
-  - **Tests** — `assert {:ok, user} = create_user(attrs)` is
-    the standard ExUnit pattern.
-  - **Bang wrappers** — `def decode!(json) do {:ok, body} =
-    Jason.decode(json); body end` is the canonical "raise on
-    error" implementation.
-  - **Startup / config code** — when crashing IS the right
-    response to a config error.
+      def load_config!(path) do
+        body = File.read!(path)
+        # ...
+      end
 
   ## Detection
 
-  Flags top-level `{:ok, _} = <call>` or `{:error, _} =
-  <call>` matches when:
+  Flags `{:ok, _} = <call>` or `{:error, _} = <call>` matches when:
 
   - The match is a top-level statement in a function body
     (not inside `with`, `case`, or `if`)
   - The right-hand side is a CALL to a known-fallible function
-    pattern (`Repo.insert/update/delete`, `Jason.decode`,
-    `File.read/write`, `HTTPoison.get`, `Req.get`, etc.)
-  - The enclosing function name does NOT end in `!` (bang
-    wrapper convention)
-  - The file is NOT a test file (ExUnit's `assert` form)
+    (`Repo.insert/update/delete`, `Jason.decode`, `File.read/write`,
+    `HTTPoison.get`, `Req.get`, etc.)
 
-  Default fallible-call patterns are configurable via
-  `:fallible_calls` opt — list of `\"Module.function\"` strings.
+  The message names the bang variant (`File.read!/1`,
+  `Repo.update!/1`) when the call has one.
+
+  Default fallible calls are configurable via the `:fallible_calls`
+  opt — a list of `\"Module.function\"` strings.
+
+  ## Not flagged
+
+  - **Test files** — a file under a `test` directory, a `*_test.exs`
+    file, or a module that uses `ExUnit.Case`.
+    `assert {:ok, user} = create_user(attrs)` is the standard ExUnit
+    pattern.
+  - **Bang wrappers** — a function whose name ends in `!`:
+    `def decode!(json) do {:ok, body} = Jason.decode(json); body end`.
+  - **`Repo.transaction/1,2` given a function** —
+    `{:ok, result} = Repo.transaction(fn -> ... end)`. The function
+    form returns `{:error, _}` only when the function calls
+    `Repo.rollback/1`; a failure inside it raises. `Repo.transaction`
+    given an `Ecto.Multi` is flagged.
 
   ## Configuration
 
@@ -80,16 +89,15 @@ defmodule CredenceRules.Pattern.UnsafeAssertiveMatchOnFallibleResult do
 
   ## Why advisory + medium / medium
 
-  Real safety risk, but the carve-outs (tests, bang wrappers,
-  intentional-crash sites) are common enough that strict gating
-  would create noise. Reviewer call.
+  Real safety risk, but intentional-crash sites (startup, config) are
+  common enough that strict gating would create noise. Reviewer call.
   """
 
   use CredenceRules.Rule
 
-  alias CredenceRules.{AstKeyword, TestModule}
+  alias CredenceRules.{AstKeyword, TestPath}
 
-  @severity :medium
+  @severity :low
   @confidence :medium
 
   @hint """
@@ -111,16 +119,21 @@ defmodule CredenceRules.Pattern.UnsafeAssertiveMatchOnFallibleResult do
         {:ok, user}
       end
 
-  If the assertive match is INTENTIONAL ("if this fails it's
-  a bug"), wrap the function in a bang convention
-  (`decode!/1`) to make the contract explicit to callers.
+  If the crash is INTENTIONAL ("if this fails it's a bug"), call
+  the bang variant so the error names the cause:
+
+      user = Repo.insert!(changeset(attrs))
+
+  For a call with no bang variant, name the enclosing function with
+  a `!` (`decode!/1`) to make the contract explicit to callers.
   """
 
   @carve_outs [
-    "Test files (`use ExUnit.Case` / `CaseTemplate`) — `assert {:ok, _} = ...` is the standard ExUnit pattern. Auto-skipped.",
-    "Bang-suffix function names (`decode!/1`, `fetch!/1`) — the `!` convention announces that crashing is intentional. Auto-skipped.",
-    "Startup / config code where crashing is the right response — wrap in a bang function or accept the finding."
+    "Startup / config code where crashing is the right response — call the bang variant or accept the finding.",
+    "A call on a resource the function has just created (a file opened right after its path is generated), where the error branch is unreachable."
   ]
+
+  @do_not "Do not bind the call to a variable before matching, pipe into it, or read the value with `elem/2`: an `{:error, _}` result still crashes unhandled."
 
   @default_fallible_calls [
     # Ecto
@@ -159,12 +172,15 @@ defmodule CredenceRules.Pattern.UnsafeAssertiveMatchOnFallibleResult do
     "Keyword.fetch"
   ]
 
+  # Default fallible calls with no `!` variant.
+  @no_bang_variant ["Repo.transaction", "System.cmd", "Code.eval_string"]
+
   @impl true
   def priority, do: 496
 
   @impl true
   def check(ast, opts) do
-    if TestModule.exunit_file?(ast) do
+    if TestPath.test_code?(ast, opts) do
       []
     else
       fallible_set = MapSet.new(Keyword.get(opts, :fallible_calls, @default_fallible_calls))
@@ -189,7 +205,7 @@ defmodule CredenceRules.Pattern.UnsafeAssertiveMatchOnFallibleResult do
               |> top_level_statements()
               |> Enum.flat_map(&maybe_flag_statement(&1, fallible_set, name))
 
-            {node, findings ++ acc}
+            {node, Enum.reverse(findings, acc)}
           end
 
         node, acc ->
@@ -216,38 +232,55 @@ defmodule CredenceRules.Pattern.UnsafeAssertiveMatchOnFallibleResult do
   # Flag `{:ok, _} = <call>` or `{:error, _} = <call>` where call
   # matches the fallible pattern.
   defp maybe_flag_statement({:=, meta, [pattern, rhs]}, fallible_set, fn_name) do
-    if ok_or_error_pattern?(pattern) and fallible_call?(rhs, fallible_set),
-      do: [build_issue(meta, rhs, fn_name)],
-      else: []
+    with {tag, _} when tag in [:ok, :error] <- pattern,
+         name when is_binary(name) <- fallible_call(rhs, fallible_set),
+         false <- transaction_fun?(name, rhs) do
+      [build_issue(meta, tag, name, rhs, fn_name)]
+    else
+      _ -> []
+    end
   end
 
   defp maybe_flag_statement(_, _, _), do: []
 
-  defp ok_or_error_pattern?({:ok, _}), do: true
-  defp ok_or_error_pattern?({:error, _}), do: true
-  defp ok_or_error_pattern?(_), do: false
-
-  defp fallible_call?({{:., _, [{:__aliases__, _, segments}, fun]}, _, _args}, fallible_set)
+  # The `"Module.function"` name of `rhs` if it is a fallible call.
+  defp fallible_call({{:., _, [{:__aliases__, _, segments}, fun]}, _, _args}, fallible_set)
        when is_atom(fun) do
-    module = Enum.map_join(segments, ".", &Atom.to_string/1)
-    name = module <> "." <> Atom.to_string(fun)
-    MapSet.member?(fallible_set, name)
+    name = Enum.map_join(segments, ".", &Atom.to_string/1) <> "." <> Atom.to_string(fun)
+    if MapSet.member?(fallible_set, name), do: name
   end
 
-  defp fallible_call?(_, _), do: false
+  defp fallible_call(_rhs, _fallible_set), do: nil
 
-  defp build_issue(meta, rhs, fn_name) do
-    call_str = Macro.to_string(rhs)
+  # `Repo.transaction(fn -> ... end)` and `Repo.transaction(&fun/0)`.
+  defp transaction_fun?("Repo.transaction", {_callee, _, [{form, _, _} | _]}),
+    do: form in [:fn, :&]
+
+  defp transaction_fun?(_name, _rhs), do: false
+
+  defp build_issue(meta, tag, name, {_callee, _, args} = rhs, fn_name) do
+    other = if tag == :ok, do: :error, else: :ok
 
     %Issue{
       rule: :unsafe_assertive_match_on_fallible_result,
       message:
-        "`{:ok, _} = #{call_str}` in `#{fn_name}` — assertive match on a fallible " <>
-          "call. The call returns `{:error, _}` on failure (validation errors, malformed " <>
-          "input, disk / network errors); the match will crash with `MatchError`. Use " <>
-          "`case` for explicit error handling, or wrap the function as `#{fn_name}!/N` " <>
-          "to make the crashing contract explicit.",
+        "`{#{inspect(tag)}, _} = #{Macro.to_string(rhs)}` in `#{fn_name}` crashes with a " <>
+          "`MatchError` when the call returns `{#{inspect(other)}, _}`. Handle that result " <>
+          "with `case` or `with`. " <> intentional_crash(tag, name, length(args), fn_name),
       meta: %{line: Keyword.get(meta, :line), function: fn_name}
     }
   end
+
+  defp intentional_crash(:ok, name, arity, fn_name) do
+    if name in @default_fallible_calls and name not in @no_bang_variant,
+      do:
+        "If a crash is the intended outcome, call `#{name}!/#{arity}`, which raises " <>
+          "an error that names the cause.",
+      else: intentional_crash(:error, name, arity, fn_name)
+  end
+
+  defp intentional_crash(:error, _name, _arity, fn_name),
+    do:
+      "If a crash is the intended outcome, name the function `#{fn_name}!` so callers " <>
+        "see the contract."
 end

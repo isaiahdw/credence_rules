@@ -206,4 +206,105 @@ defmodule CredenceRules.Pattern.UnsafeAssertiveMatchOnFallibleResultTest do
       assert [] = analyze("x = 1")
     end
   end
+
+  describe "check/2 — Repo.transaction" do
+    test "ignores the function form" do
+      source = ~S"""
+      defmodule M do
+        def update_all(rows) do
+          {:ok, count} = Repo.transaction(fn -> update(rows) end)
+          {:ok, _} = Repo.transaction(&sweep/0, timeout: 5_000)
+          count
+        end
+      end
+      """
+
+      assert analyze(source) == []
+    end
+
+    test "flags the Ecto.Multi form" do
+      source = ~S"""
+      defmodule M do
+        def update_all(multi) do
+          {:ok, changes} = Repo.transaction(multi)
+          changes
+        end
+      end
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.message =~ "name the function `update_all!`"
+      refute issue.message =~ "Repo.transaction!"
+    end
+  end
+
+  describe "check/2 — message" do
+    test "names the bang variant with its arity" do
+      source = ~S"""
+      defmodule M do
+        def load(path, changeset) do
+          {:ok, data} = File.read(path)
+          {:ok, file} = File.open(path, [:write])
+          {:ok, person} = Repo.update(changeset)
+          {data, file, person}
+        end
+      end
+      """
+
+      assert [read, open, update] = analyze(source)
+      assert read.message =~ "call `File.read!/1`"
+      assert open.message =~ "call `File.open!/2`"
+      assert update.message =~ "call `Repo.update!/1`"
+      assert read.message =~ "returns `{:error, _}`"
+    end
+
+    test "describes an `{:error, _}` match without a bang variant" do
+      source = ~S"""
+      defmodule M do
+        def reject(changeset) do
+          {:error, changeset} = Repo.insert(changeset)
+          changeset
+        end
+      end
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.message =~ "`{:error, _} = Repo.insert(changeset)`"
+      assert issue.message =~ "returns `{:ok, _}`"
+      refute issue.message =~ "Repo.insert!"
+    end
+
+    test "offers no bang variant for a configured call" do
+      source = ~S"""
+      defmodule M do
+        def sync(id) do
+          {:ok, body} = MyApp.Client.fetch(id)
+          body
+        end
+      end
+      """
+
+      assert [issue] = analyze(source, fallible_calls: ["MyApp.Client.fetch"])
+      assert issue.message =~ "name the function `sync!`"
+    end
+  end
+
+  describe "check/2 — test files" do
+    @factory ~S"""
+    defmodule MyApp.Factory do
+      def insert_user(attrs) do
+        {:ok, user} = Repo.insert(changeset(attrs))
+        user
+      end
+    end
+    """
+
+    test "ignores a file under test" do
+      assert analyze(@factory, source_path: "test/support/factory.ex") == []
+    end
+
+    test "flags the same module under lib" do
+      assert [_] = analyze(@factory, source_path: "lib/my_app/factory.ex")
+    end
+  end
 end

@@ -33,23 +33,11 @@ defmodule CredenceRules.Pattern.EmptyMapPatternAsShapeClaimTest do
       assert [_] = analyze(source)
     end
 
-    test "body uses Map.get(var, key)" do
+    test "body uses Map.fetch!(var, key)" do
       source = ~S"""
       defmodule M do
         def handle(%{} = payload) do
-          decode(Map.get(payload, :body))
-        end
-      end
-      """
-
-      assert [_] = analyze(source)
-    end
-
-    test "body uses var[key]" do
-      source = ~S"""
-      defmodule M do
-        def handle(%{} = payload) do
-          decode(payload["body"])
+          decode(Map.fetch!(payload, :body))
         end
       end
       """
@@ -114,6 +102,18 @@ defmodule CredenceRules.Pattern.EmptyMapPatternAsShapeClaimTest do
       defmodule M do
         def handle(%{} = params) do
           {:ok, params}
+        end
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+
+    test "body reads keys only with var[key], Map.get or Map.fetch" do
+      source = ~S"""
+      defmodule M do
+        def authentication(%{} = session) do
+          session["override"] || Map.get(session, "mode") || Map.fetch(session, "kind")
         end
       end
       """

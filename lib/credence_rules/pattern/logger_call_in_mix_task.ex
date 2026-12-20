@@ -135,6 +135,8 @@ defmodule CredenceRules.Pattern.LoggerCallInMixTask do
     "Logger.configure / Logger.metadata / Logger.put_application_level — these configure the logger, they don't log. Auto-skipped (explicit level allowlist)."
   ]
 
+  @do_not "Do not swap to `Logger.log/2` or `IO.puts/1`, or log through an alias of `Logger`: the output still bypasses `Mix.shell()`."
+
   @logger_levels ~w(debug info notice warning warn error critical alert emergency)a
 
   @default_logger_modules ["Logger"]

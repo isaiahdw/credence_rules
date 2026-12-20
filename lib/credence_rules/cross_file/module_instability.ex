@@ -1,7 +1,3 @@
-# credence-file:cross_file_duplicate_block — this module is an AST pattern
-#   matcher whose check/2 + Macro.prewalk + build_issue shape is the Rule
-#   contract itself, so the structural duplication is inherent to the form
-#   rather than a smell
 defmodule CredenceRules.CrossFile.ModuleInstability do
   @moduledoc """
   Coupling rule: a module's **instability** is
@@ -38,6 +34,18 @@ defmodule CredenceRules.CrossFile.ModuleInstability do
   `@behaviour Application` / `Supervisor`, `Mix.Tasks.*`. Process owners
   (GenServer / gen_statem) are NOT exempt — they go through the gate
   below, so a focused one is spared but a god-process still surfaces.
+
+  **Framework entry points are exempt** — the framework calls them and
+  application code does not, so they are fan-in-0 leaves by
+  construction: controllers, LiveViews, LiveComponents, views, HTML
+  modules and channels (`use MyAppWeb, :controller` and the other
+  kinds, or `use Phoenix.*`), plugs (`use Plug.*`, `@behaviour Plug`),
+  ExUnit cases and case templates, and ExMachina factories. See
+  `CredenceRules.CrossFile.ModuleSource.framework_entry_point?/1`.
+
+  **Test code is exempt** — a module in a file under a `test` directory
+  or named `*_test.exs` depends on the code it exercises and nothing
+  depends on it.
 
   **Everything else needs ≥ `:min_signals` corroborating smells** from:
 
@@ -95,8 +103,7 @@ defmodule CredenceRules.CrossFile.ModuleInstability do
   @behaviour CredenceRules.CrossFile.Rule
 
   alias CredenceRules.AstKeyword
-  alias CredenceRules.CrossFile.{GraphSource, ModuleGraph}
-  alias CredenceRules.PathExclusion
+  alias CredenceRules.CrossFile.{GraphSource, ModuleGraph, ModuleSource}
   alias Credence.Issue
 
   @default_max_instability 0.8
@@ -129,6 +136,11 @@ defmodule CredenceRules.CrossFile.ModuleInstability do
                     :format_status
                   ])
 
+  @doc false
+  def do_not,
+    do:
+      "Do not fold the public functions into one dispatching entry point or reach dependencies through a computed module name to lower the counts: the module still changes whenever any of them does."
+
   @impl true
   def check(files, opts) do
     thresholds = %{
@@ -141,9 +153,7 @@ defmodule CredenceRules.CrossFile.ModuleInstability do
       role_aware?: Keyword.get(opts, :role_aware, true)
     }
 
-    exclude = opts |> Keyword.get(:exclude_modules, []) |> module_name_set()
-    files = PathExclusion.filter_files(files, opts)
-    graph = GraphSource.resolve(files, opts)
+    {files, graph, exclude} = GraphSource.scope(files, opts)
     signals = build_signal_map(files)
     in_cycle = cycle_members(graph)
 
@@ -160,16 +170,6 @@ defmodule CredenceRules.CrossFile.ModuleInstability do
     |> ModuleGraph.strongly_connected_components()
     |> Enum.filter(&match?([_, _ | _], &1))
     |> List.flatten()
-    |> MapSet.new()
-  end
-
-  # `graph.modules` carries module names as strings; users pass atoms.
-  defp module_name_set(mods) do
-    mods
-    |> Enum.map(fn
-      mod when is_atom(mod) -> Atom.to_string(mod) |> String.replace_prefix("Elixir.", "")
-      mod when is_binary(mod) -> mod
-    end)
     |> MapSet.new()
   end
 
@@ -196,6 +196,10 @@ defmodule CredenceRules.CrossFile.ModuleInstability do
       composition_root?(sig) ->
         []
 
+      # Framework entry points and test code are leaves by construction.
+      leaf_by_design?(sig) or ModuleSource.test_path?(Map.get(graph.module_to_file, module)) ->
+        []
+
       # No source AST (BEAM-only graph): fall back to the raw metric.
       is_nil(sig) ->
         [issue(module, graph, fan_in, fan_out, t, sig, [])]
@@ -214,6 +218,9 @@ defmodule CredenceRules.CrossFile.ModuleInstability do
 
   defp composition_root?(%{composition_root?: true}), do: true
   defp composition_root?(_), do: false
+
+  defp leaf_by_design?(%{entry_point?: true}), do: true
+  defp leaf_by_design?(_), do: false
 
   # High instability + fan-out alone is normal for a coordinator or a
   # deep module. We only warn when it's corroborated by ≥ `:min_signals`
@@ -246,7 +253,7 @@ defmodule CredenceRules.CrossFile.ModuleInstability do
   defp issue(module, graph, fan_in, fan_out, t, signals, present) do
     path = Map.get(graph.module_to_file, module)
     rounded = Float.round(compute_instability(fan_in, fan_out), 2)
-    %{public_api: public_api, loc: loc} = signals || %{public_api: nil, loc: nil}
+    %{public_api: public_api, loc: loc, line: line} = signals || %{public_api: nil, loc: nil, line: nil}
 
     %Issue{
       rule: :module_instability,
@@ -254,12 +261,9 @@ defmodule CredenceRules.CrossFile.ModuleInstability do
         "`#{module}` has instability #{rounded} " <>
           "(#{fan_out} fan-out, #{fan_in} fan-in; threshold #{t.max_instability})" <>
           signals_clause(present) <>
-          ". Modules with high instability AND high fan-out are churn sources — " <>
-          "every dependency change ripples outward. Either pull the volatile " <>
-          "logic into smaller leaf modules, or have fewer modules depend on " <>
-          "this one (Stable Dependencies Principle).",
+          ". " <> advice(fan_in),
       meta: %{
-        line: nil,
+        line: line,
         path: path,
         instability: rounded,
         fan_in: fan_in,
@@ -271,6 +275,19 @@ defmodule CredenceRules.CrossFile.ModuleInstability do
     }
   end
 
+  defp advice(0) do
+    "It depends on many modules and nothing in the project depends on it, so " <>
+      "every change in those modules lands here. Pull the volatile logic into " <>
+      "smaller leaf modules (Stable Dependencies Principle)."
+  end
+
+  defp advice(_fan_in) do
+    "Modules with high instability AND high fan-out are churn sources — " <>
+      "every dependency change ripples outward. Either pull the volatile " <>
+      "logic into smaller leaf modules, or have fewer modules depend on " <>
+      "this one (Stable Dependencies Principle)."
+  end
+
   defp signals_clause([]), do: ""
   defp signals_clause(present), do: ", corroborated by #{Enum.join(present, ", ")}"
 
@@ -280,17 +297,19 @@ defmodule CredenceRules.CrossFile.ModuleInstability do
   defp build_signal_map(files) do
     Enum.reduce(files, %{}, fn {_path, ast}, acc ->
       case defmodule_node(ast) do
-        {name, body} -> Map.put(acc, name, signals_from(name, body))
+        {name, body, line} -> Map.put(acc, name, signals_from(name, body, line))
         nil -> acc
       end
     end)
   end
 
-  defp signals_from(name, body) do
+  defp signals_from(name, body, line) do
     %{
       composition_root?: composition_root_source?(name, body),
+      entry_point?: ModuleSource.framework_entry_point?(body),
       public_api: public_api_count(body),
       loc: line_span(body),
+      line: line,
       callbacks: callback_clause_count(body)
     }
   end
@@ -395,10 +414,10 @@ defmodule CredenceRules.CrossFile.ModuleInstability do
   end
 
   # The defining module: first `defmodule` in the file. Returns
-  # `{module_name_string, body_ast}` or nil.
-  defp defmodule_node({:defmodule, _, [alias_node, kw]}) when is_list(kw) do
+  # `{module_name_string, body_ast, line}` or nil.
+  defp defmodule_node({:defmodule, meta, [alias_node, kw]}) when is_list(kw) do
     case {ModuleGraph.module_name(alias_node), AstKeyword.get(kw, :do)} do
-      {name, body} when is_binary(name) -> {name, body}
+      {name, body} when is_binary(name) -> {name, body, Keyword.get(meta, :line)}
       _ -> nil
     end
   end

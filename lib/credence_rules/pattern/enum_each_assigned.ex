@@ -44,12 +44,7 @@ defmodule CredenceRules.Pattern.EnumEachAssigned do
   end
 
   # _var = Enum.each(...)
-  defp match_each_assigned({:=, _, [_lhs, rhs]}) do
-    case extract_each_call(rhs) do
-      {:ok, meta} -> {:ok, meta}
-      :error -> :error
-    end
-  end
+  defp match_each_assigned({:=, _, [_lhs, rhs]}), do: extract_each_call(rhs)
 
   defp match_each_assigned(_), do: :error
 

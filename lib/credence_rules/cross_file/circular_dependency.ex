@@ -42,10 +42,15 @@ defmodule CredenceRules.CrossFile.CircularDependency do
   Builds the project's module dependency graph (via
   `CredenceRules.CrossFile.ModuleGraph`), runs Tarjan's SCC
   algorithm, and emits one finding per SCC of size ≥ 2. The finding
-  attaches to the lexicographically-smallest module's file for
-  determinism (any module in the cycle could fairly own the
-  finding — the smallest-name choice is just so the report doesn't
-  flip between runs).
+  attaches to the `defmodule` line of the lexicographically-smallest
+  module, so the report doesn't flip between runs.
+
+  A small SCC is reported as its member list. A larger one is
+  reported as its size plus its shortest cycles
+  (`A → B → A`) — each is a concrete loop with a back-edge to cut,
+  where the member list of a large SCC is not. `meta.cycle` carries
+  every member and `meta.shortest_cycles` the cycles named in the
+  message.
 
   Stdlib / dependency modules (`Enum`, `Repo`, `Phoenix`, …) are
   filtered out at graph-build time, so they can't cause cycles in
@@ -62,59 +67,143 @@ defmodule CredenceRules.CrossFile.CircularDependency do
 
   @behaviour CredenceRules.CrossFile.Rule
 
-  alias CredenceRules.CrossFile.{GraphSource, ModuleGraph}
+  alias CredenceRules.CrossFile.{GraphSource, ModuleGraph, ModuleSource}
   alias CredenceRules.PathExclusion
   alias Credence.Issue
 
-  # Modules named in the prose message before it truncates. Six fits a
-  # terminal line and covers essentially every hand-written cycle.
+  # Modules named in a member list or a single cycle before it
+  # truncates. Six fits a terminal line.
   @cycle_display_limit 6
+
+  @doc false
+  def do_not,
+    do:
+      "Do not hide the back-edge behind `Module.concat/1` or a module name held in a variable or config: the modules still need each other at runtime."
+
+  # Shortest cycles named for an SCC larger than the display limit.
+  @shortest_cycle_limit 3
 
   @impl true
   def check(files, opts) do
-    graph = files |> PathExclusion.filter_files(opts) |> GraphSource.resolve(opts)
+    files = PathExclusion.filter_files(files, opts)
+    graph = GraphSource.resolve(files, opts)
+    lines = ModuleSource.line_by_module(files)
 
     graph
     |> ModuleGraph.strongly_connected_components()
     |> Enum.filter(&match?([_, _ | _], &1))
-    |> Enum.map(&build_issue(&1, graph))
+    |> Enum.map(&build_issue(&1, graph, lines))
     |> Enum.sort_by(& &1.meta.path)
   end
 
-  defp build_issue(scc, %ModuleGraph{module_to_file: m2f}) do
+  defp build_issue(scc, %ModuleGraph{module_to_file: m2f} = graph, lines) do
     [attach_to | _] = sorted = Enum.sort(scc)
-    path = Map.get(m2f, attach_to)
+    shortest = if large?(sorted), do: shortest_cycles(sorted, graph), else: []
 
     %Issue{
       rule: :circular_module_dependency,
       message:
         "Circular module dependency: " <>
-          render_cycle(sorted) <>
+          render(sorted, shortest) <>
           ". Modules in a cycle share build, test, and reasoning lifetimes — " <>
           "you can't change one without considering the others. Pick the " <>
           "natural dependency direction and route the back-edge through a " <>
           "third module both can depend on.",
-      meta: %{line: nil, path: path, cycle: sorted}
+      meta: %{
+        line: Map.get(lines, attach_to),
+        path: Map.get(m2f, attach_to),
+        cycle: sorted,
+        shortest_cycles: shortest,
+        involved_files: files_of(sorted, m2f)
+      }
     }
   end
 
-  # A small cycle IS its list — you need every name to see the loop, and
-  # that's the actionable content. A large one isn't: the facts that
-  # matter are how big it is and where it attaches, while the full
-  # enumeration is thousands of characters on a single line (one
-  # 142-module cycle rendered at ~7 KB, burying every other finding in
-  # the run, and in `github` format becoming one unreadable annotation).
-  #
-  # `meta.cycle` carries the complete sorted list either way, so machine
-  # consumers lose nothing to the truncation.
-  defp render_cycle(sorted) do
-    case Enum.split(sorted, @cycle_display_limit) do
-      {shown, []} ->
-        Enum.join(shown, " ↔ ")
+  defp large?(sorted), do: length(sorted) > @cycle_display_limit
 
-      {shown, rest} ->
-        "#{length(sorted)} modules — " <>
-          Enum.join(shown, " ↔ ") <> " ↔ … (+#{length(rest)} more)"
+  # The file of every module in the cycle, so a run scoped to changed
+  # files reports a cycle that any of them closes.
+  defp files_of(modules, m2f) do
+    modules
+    |> Enum.map(&Map.get(m2f, &1))
+    |> Enum.reject(&is_nil/1)
+    |> Enum.uniq()
+    |> Enum.sort()
+  end
+
+  # A small cycle IS its list — you need every name to see the loop.
+  # A large SCC is named by its size and its shortest cycles; the
+  # complete member list is in `meta.cycle`.
+  defp render(sorted, []), do: Enum.join(sorted, " ↔ ")
+
+  defp render(sorted, shortest) do
+    "#{length(sorted)} modules are mutually reachable. Shortest " <>
+      "#{if match?([_], shortest), do: "cycle", else: "cycles"}: " <>
+      Enum.map_join(shortest, "; ", &render_cycle/1)
+  end
+
+  # `A → B → A`, truncated past the display limit.
+  defp render_cycle([first | _] = cycle) do
+    case Enum.split(cycle, @cycle_display_limit) do
+      {shown, []} -> Enum.join(shown ++ [first], " → ")
+      {shown, rest} -> Enum.join(shown, " → ") <> " → … (+#{length(rest)} more) → " <> first
     end
+  end
+
+  # The shortest cycle through each member, deduplicated, shortest
+  # first. Each cycle is a module list starting at its smallest name;
+  # the edge from the last module back to the first closes it.
+  defp shortest_cycles(sorted, %ModuleGraph{} = graph) do
+    members = MapSet.new(sorted)
+
+    successors =
+      Map.new(sorted, fn module ->
+        {module, graph |> ModuleGraph.fan_out(module) |> Enum.filter(&MapSet.member?(members, &1))}
+      end)
+
+    sorted
+    |> Enum.map(&shortest_cycle_through(&1, successors))
+    |> Enum.reject(&is_nil/1)
+    |> Enum.map(&rotate_to_smallest/1)
+    |> Enum.uniq()
+    |> Enum.sort_by(&{length(&1), &1})
+    |> Enum.take(@shortest_cycle_limit)
+  end
+
+  # Breadth-first search from `start`; the first edge found back to
+  # `start` closes a shortest cycle through it.
+  defp shortest_cycle_through(start, successors) do
+    bfs([start], %{start => nil}, start, successors)
+  end
+
+  defp bfs([], _parents, _start, _successors), do: nil
+
+  defp bfs(frontier, parents, start, successors) do
+    case Enum.find(frontier, &(start in Map.fetch!(successors, &1))) do
+      nil ->
+        {next, parents} =
+          Enum.reduce(frontier, {[], parents}, fn module, acc ->
+            successors |> Map.fetch!(module) |> Enum.reduce(acc, &visit(&1, module, &2))
+          end)
+
+        bfs(Enum.reverse(next), parents, start, successors)
+
+      last ->
+        path_to(last, parents, [])
+    end
+  end
+
+  defp visit(module, from, {next, parents}) do
+    if Map.has_key?(parents, module),
+      do: {next, parents},
+      else: {[module | next], Map.put(parents, module, from)}
+  end
+
+  defp path_to(nil, _parents, acc), do: acc
+  defp path_to(module, parents, acc), do: path_to(Map.fetch!(parents, module), parents, [module | acc])
+
+  defp rotate_to_smallest(cycle) do
+    {before, rest} = Enum.split_while(cycle, &(&1 != Enum.min(cycle)))
+    rest ++ before
   end
 end

@@ -103,7 +103,7 @@ defmodule CredenceRules.Pattern.NoTodoOrRoadmapCommentTest do
         """
 
       issues = analyze(source)
-      assert length(issues) == 3
+      assert [_, _, _] = issues
       lines = Enum.map(issues, & &1.meta.line)
       assert lines == [1, 4, 7]
     end

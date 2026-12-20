@@ -123,6 +123,8 @@ defmodule CredenceRules.Pattern.ListCheckThenHeadTail do
     "`List.last(list)` when you genuinely need the last element — pattern matching can't grab the tail's last element from an arbitrary list. The smell flagged here is the GUARDED form."
   ]
 
+  @do_not "Do not invert the check (`if list == [] ... else`) or spell it `length(list) != 0`: the list is still tested and then taken apart in two steps."
+
   @impl true
   def priority, do: 489
 

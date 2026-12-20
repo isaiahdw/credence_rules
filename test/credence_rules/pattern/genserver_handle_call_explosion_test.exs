@@ -16,8 +16,9 @@ defmodule CredenceRules.Pattern.GenserverHandleCallExplosionTest do
   defp genserver_with_handlers(count) do
     handlers =
       1..count
-      |> Enum.map(fn n -> "def handle_call({:msg_#{n}, x}, _from, state), do: {:reply, x, state}" end)
-      |> Enum.join("\n  ")
+      |> Enum.map_join("\n  ", fn n ->
+        "def handle_call({:msg_#{n}, x}, _from, state), do: {:reply, x, state}"
+      end)
 
     "defmodule Bloat do\n  use GenServer\n  #{handlers}\nend"
   end
@@ -86,8 +87,9 @@ defmodule CredenceRules.Pattern.GenserverHandleCallExplosionTest do
     defp per_instance_genserver(count, start_link_body) do
       handlers =
         1..count
-        |> Enum.map(fn n -> "def handle_call({:msg_#{n}, x}, _from, state), do: {:reply, x, state}" end)
-        |> Enum.join("\n  ")
+        |> Enum.map_join("\n  ", fn n ->
+          "def handle_call({:msg_#{n}, x}, _from, state), do: {:reply, x, state}"
+        end)
 
       "defmodule PerInstance do\n  use GenServer\n\n  #{start_link_body}\n\n  #{handlers}\nend"
     end
@@ -138,7 +140,7 @@ defmodule CredenceRules.Pattern.GenserverHandleCallExplosionTest do
 
         defp via_tuple(id), do: {:via, Registry, {MyApp.Registry, id}}
 
-        #{1..10 |> Enum.map(fn n -> "def handle_call(:msg_#{n}, _, s), do: {:reply, s, s}" end) |> Enum.join("\n  ")}
+        #{1..10 |> Enum.map_join("\n  ", fn n -> "def handle_call(:msg_#{n}, _, s), do: {:reply, s, s}" end)}
       end
       """
 
@@ -164,8 +166,9 @@ defmodule CredenceRules.Pattern.GenserverHandleCallExplosionTest do
     defp read_bypass_genserver(count, read_fns) do
       writes =
         1..count
-        |> Enum.map(fn n -> "def handle_call({:put_#{n}, k, v}, _, state), do: {:reply, :ok, state}" end)
-        |> Enum.join("\n  ")
+        |> Enum.map_join("\n  ", fn n ->
+          "def handle_call({:put_#{n}, k, v}, _, state), do: {:reply, :ok, state}"
+        end)
 
       """
       defmodule Cache do
@@ -247,7 +250,7 @@ defmodule CredenceRules.Pattern.GenserverHandleCallExplosionTest do
           {:ok, %{}}
         end
 
-        #{1..10 |> Enum.map(fn n -> "def handle_call({:put_#{n}, k, v}, _, s), do: {:reply, :ok, s}" end) |> Enum.join("\n  ")}
+        #{1..10 |> Enum.map_join("\n  ", fn n -> "def handle_call({:put_#{n}, k, v}, _, s), do: {:reply, :ok, s}" end)}
       end
       """
 
@@ -294,7 +297,7 @@ defmodule CredenceRules.Pattern.GenserverHandleCallExplosionTest do
 
         def get_user(id), do: :ets.lookup(:cache, id)
 
-        #{1..14 |> Enum.map(fn n -> "def handle_call({:put_#{n}, k, v}, _, s), do: {:reply, :ok, s}" end) |> Enum.join("\n  ")}
+        #{1..14 |> Enum.map_join("\n  ", fn n -> "def handle_call({:put_#{n}, k, v}, _, s), do: {:reply, :ok, s}" end)}
       end
       """
 
@@ -321,7 +324,7 @@ defmodule CredenceRules.Pattern.GenserverHandleCallExplosionTest do
 
         def get_user(id), do: :ets.lookup(:cache, id)
 
-        #{1..10 |> Enum.map(fn n -> "def handle_call({:put_#{n}, k, v}, _, s), do: {:reply, :ok, s}" end) |> Enum.join("\n  ")}
+        #{1..10 |> Enum.map_join("\n  ", fn n -> "def handle_call({:put_#{n}, k, v}, _, s), do: {:reply, :ok, s}" end)}
       end
       """
 
@@ -337,7 +340,7 @@ defmodule CredenceRules.Pattern.GenserverHandleCallExplosionTest do
           GenServer.start_link(__MODULE__, opts, name: {:via, Registry, {MyApp.Registry, opts[:id]}})
         end
 
-        #{1..10 |> Enum.map(fn n -> "def handle_call(:msg_#{n}, _, s), do: {:reply, s, s}" end) |> Enum.join("\n  ")}
+        #{1..10 |> Enum.map_join("\n  ", fn n -> "def handle_call(:msg_#{n}, _, s), do: {:reply, s, s}" end)}
       end
       """
 

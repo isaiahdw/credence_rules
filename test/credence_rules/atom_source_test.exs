@@ -1,0 +1,105 @@
+defmodule CredenceRules.AtomSourceTest do
+  use ExUnit.Case, async: true
+
+  alias CredenceRules.AtomSource
+
+  doctest CredenceRules.AtomSource
+
+  defp contexts(source) do
+    ast = Code.string_to_quoted!(source)
+    for {_node, context} <- AtomSource.sites(ast, &match?({:mint, _, _}, &1)), do: context
+  end
+
+  defp bounded(source), do: source |> contexts() |> Enum.map(&Enum.sort(&1.bounded))
+
+  describe "sites/2 — bounded variables" do
+    test "a guard on the function head" do
+      assert bounded("def f(x, y) when x in [1, 2] and is_atom(y), do: mint(x)") == [[:x]]
+    end
+
+    test "a guard on a case or fn clause" do
+      source = ~S"""
+      def f(pair) do
+        case pair do
+          {"size", size} when size in ["full", "wide"] -> mint(size)
+          {"size", size} -> mint(size)
+        end
+      end
+      """
+
+      assert bounded(source) == [[:size], []]
+    end
+
+    test "the do block of an if, and not its else block" do
+      source = ~S"""
+      def f(level, levels) do
+        if level in levels do
+          mint(level)
+        else
+          mint(level)
+        end
+      end
+      """
+
+      assert bounded(source) == [[:level], []]
+    end
+
+    test "a negated test bounds nothing" do
+      assert bounded("def f(x) when x not in [1, 2], do: mint(x)") == [[]]
+    end
+
+    test "a comprehension over a fixed collection or with an `in` filter" do
+      assert bounded("for kind <- [:a, :b], do: mint(kind)") == [[:kind]]
+      assert bounded("for kind <- @kinds, do: mint(kind)") == [[:kind]]
+      assert bounded("for kind <- ~w(a b), n <- 1..3, do: mint(kind, n)") == [[:kind, :n]]
+      assert bounded("for kind <- kinds, kind in @allowed, do: mint(kind)") == [[:kind]]
+      assert bounded("for kind <- kinds, do: mint(kind)") == [[]]
+    end
+
+    test "a function passed to Enum over a fixed collection" do
+      assert bounded("Enum.map([:a, :b], fn kind -> mint(kind) end)") == [[:kind]]
+      assert bounded("@kinds |> Enum.each(fn kind -> mint(kind) end)") == [[:kind]]
+      assert bounded("Enum.map(kinds, fn kind -> mint(kind) end)") == [[]]
+    end
+
+    test "a variable matched from a fixed collection earlier in the block" do
+      source = ~S"""
+      def f(n) do
+        mint(color)
+        color = Enum.at(@colors, n)
+        mint(color)
+      end
+      """
+
+      assert bounded(source) == [[], [:color]]
+    end
+  end
+
+  describe "sites/2 — position" do
+    test "reports the enclosing definition and its parameters" do
+      assert [%{function: :defp, params: params}] = contexts("defp f(%{a: a}, b), do: mint(a)")
+      assert Enum.sort(params) == [:a, :b]
+    end
+
+    test "a module body and an unquote run at compile time" do
+      source = ~S"""
+      defmodule M do
+        @key mint(:a)
+
+        def f(x), do: mint(x)
+
+        for name <- @names do
+          def unquote(mint(name))(), do: {mint(1), unquote(mint(name))}
+        end
+      end
+      """
+
+      assert Enum.map(contexts(source), & &1.compile_time?) == [true, false, false, true]
+    end
+
+    test "reports the variable a site is matched into" do
+      assert [%{assigned_to: :node}, %{assigned_to: nil}] =
+               contexts("node = mint(name)\nother = wrap(mint(name))")
+    end
+  end
+end

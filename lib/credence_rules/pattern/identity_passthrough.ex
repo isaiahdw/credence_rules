@@ -18,6 +18,18 @@ defmodule CredenceRules.Pattern.IdentityPassthrough do
 
       do_something()
 
+  ## Detection
+
+  Fires when a `case` has two or more clauses and each body rebuilds
+  its own pattern.
+
+  A clause whose pattern contains a map or struct is not an identity:
+  `%{a: a} -> %{a: a}` drops every other key.
+
+  Without a catch-all clause (`other -> other`) the `case` raises
+  `CaseClauseError` on an unmatched value, while the bare expression
+  returns it. The finding says so when that applies.
+
   Companion rules: `CredenceRules.Pattern.WithIdentityDo` and
   `CredenceRules.Pattern.WithIdentityElse` cover the equivalent
   `with` shapes.
@@ -28,6 +40,8 @@ defmodule CredenceRules.Pattern.IdentityPassthrough do
 
   use CredenceRules.Rule
 
+  alias CredenceRules.IdentityClause
+
   @impl true
   def priority, do: 450
 
@@ -36,8 +50,8 @@ defmodule CredenceRules.Pattern.IdentityPassthrough do
     {_ast, issues} =
       Macro.prewalk(ast, [], fn
         {:case, meta, [_expr, [do: clauses]]} = node, acc when is_list(clauses) ->
-          if match?([_, _ | _], clauses) and Enum.all?(clauses, &identity_clause?/1),
-            do: {node, [build_issue(meta) | acc]},
+          if match?([_, _ | _], clauses) and Enum.all?(clauses, &IdentityClause.identity?/1),
+            do: {node, [build_issue(meta, Enum.any?(clauses, &IdentityClause.catch_all?/1)) | acc]},
             else: {node, acc}
 
         node, acc ->
@@ -47,23 +61,20 @@ defmodule CredenceRules.Pattern.IdentityPassthrough do
     Enum.reverse(issues)
   end
 
-  defp identity_clause?({:->, _, [[pattern], body]}), do: strip(pattern) == strip(body)
-  defp identity_clause?(_), do: false
-
-  defp strip(ast) do
-    Macro.prewalk(ast, fn
-      {form, _meta, args} -> {form, [], args}
-      other -> other
-    end)
-  end
-
-  defp build_issue(meta) do
+  defp build_issue(meta, exhaustive?) do
     %Issue{
       rule: :identity_passthrough,
       message:
         "Identity `case` — every clause returns exactly what it matched. Drop the " <>
-          "`case` and use the expression directly.",
+          "`case` and use the expression directly." <> non_exhaustive_note(exhaustive?),
       meta: %{line: Keyword.get(meta, :line)}
     }
   end
+
+  defp non_exhaustive_note(true), do: ""
+
+  defp non_exhaustive_note(false),
+    do:
+      " The `case` raises `CaseClauseError` on a value no clause matches; " <>
+        "the bare expression returns that value instead."
 end

@@ -1,7 +1,3 @@
-# credence-file:repeated_case_arm_body — this module is an AST pattern matcher
-#   whose check/2 + Macro.prewalk + build_issue shape is the Rule contract
-#   itself, so the structural duplication is inherent to the form rather than a
-#   smell
 defmodule CredenceRules.Pattern.LargeDefstruct do
   @moduledoc """
   SRP rule: a `defstruct` that conflates multiple sub-entities under
@@ -150,6 +146,8 @@ defmodule CredenceRules.Pattern.LargeDefstruct do
     "Two-party crypto protocol state (peer_*/local_*, initiator_*/responder_*, client_*/server_*) or struct with 3+ crypto field markers (*_random, sigma*_bytes, shared_secret, etc.). The symmetry IS the algorithm. Auto-skipped.",
     "Wire-format mirrors / persisted records / parser state with many heterogeneous fields — no clustering, won't trip the rule."
   ]
+
+  @do_not "Do not rename the fields so they stop sharing a prefix: the struct still holds several entities."
 
   @default_min_cluster_size 3
   @default_min_clusters 2

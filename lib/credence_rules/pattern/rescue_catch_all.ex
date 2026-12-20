@@ -25,6 +25,15 @@ defmodule CredenceRules.Pattern.RescueCatchAll do
 
   Forms that pin to a type list are not flagged.
 
+  Both places a `rescue` can appear are read: a `try do … rescue … end`
+  block, and a function-level rescue —
+
+      def parse(input) do
+        decode!(input)
+      rescue
+        _ -> nil
+      end
+
   ## Converting an exception to a value is not swallowing it
 
   A bare-var rescue whose body *uses* the bound variable is not
@@ -72,6 +81,10 @@ defmodule CredenceRules.Pattern.RescueCatchAll do
 
   use CredenceRules.Rule
 
+  @supersedes [:try_rescue_with_safe_alternative]
+
+  @do_not "Do not mention the binding in a no-op (`_ = e`) or switch to `catch _, _`: every exception is still swallowed."
+
   alias CredenceRules.AstKeyword
 
   @impl true
@@ -102,6 +115,11 @@ defmodule CredenceRules.Pattern.RescueCatchAll do
         {:try, _meta, [clauses]} = node, acc when is_list(clauses) ->
           {node, scan_clauses(clauses) ++ acc}
 
+        # `def f(x) do … rescue … end` — the function body is the `try`.
+        {kind, _meta, [_head, clauses]} = node, acc
+        when kind in [:def, :defp, :defmacro, :defmacrop] and is_list(clauses) ->
+          {node, scan_clauses(clauses) ++ acc}
+
         node, acc ->
           {node, acc}
       end)
@@ -127,8 +145,8 @@ defmodule CredenceRules.Pattern.RescueCatchAll do
 
   defp scan_clauses(clauses) do
     case AstKeyword.get(clauses, :rescue) do
-      nil -> []
       arms when is_list(arms) -> Enum.flat_map(arms, &scan_arm/1)
+      _ -> []
     end
   end
 

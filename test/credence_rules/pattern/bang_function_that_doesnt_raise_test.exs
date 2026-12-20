@@ -130,8 +130,8 @@ defmodule CredenceRules.Pattern.BangFunctionThatDoesntRaiseTest do
       """
 
       issues = analyze(source)
-      assert length(issues) == 1
-      assert hd(issues).message =~ "fetch!/2"
+      assert [issue] = issues
+      assert issue.message =~ "fetch!/2"
     end
 
     test "does NOT flag a non-bang function" do
@@ -153,6 +153,104 @@ defmodule CredenceRules.Pattern.BangFunctionThatDoesntRaiseTest do
       """
 
       assert analyze(source) == []
+    end
+
+    test "does NOT flag a rollback out of a transaction" do
+      source = ~S"""
+      defp lock!(id) do
+        case Repo.get(Row, id) do
+          nil -> Repo.rollback(:not_found)
+          row -> row
+        end
+      end
+      """
+
+      assert analyze(source) == []
+    end
+
+    test "does NOT flag System.halt or exit" do
+      assert analyze("defp abort!(message) do\n  log(message)\n  System.halt(1)\nend") == []
+      assert analyze("defp abort!(message) do\n  exit({:shutdown, message})\nend") == []
+    end
+
+    test "does NOT flag an assertive match in the body" do
+      source = ~S"""
+      def parse!(config) do
+        {:ok, node, cookie} = parse(config)
+        {node, cookie}
+      end
+      """
+
+      assert analyze(source) == []
+    end
+
+    test "flags a body whose only matches bind variables or sit in clause patterns" do
+      source = ~S"""
+      def parse!(config) do
+        result = parse(config)
+
+        case result do
+          {:ok, %Node{} = node} -> node
+          _ -> nil
+        end
+      end
+      """
+
+      assert [_] = analyze(source)
+    end
+
+    test "does NOT flag a function with no clause that accepts every value" do
+      assert analyze("defp unwrap!({:ok, result}), do: result") == []
+      assert analyze("def configure!(mode) when mode in [:on, :off], do: put(mode)") == []
+      assert analyze("defp same!(%{slug: slug}, %{slug: slug}), do: :ok") == []
+      assert analyze("defp same!(slug, slug), do: :ok") == []
+    end
+
+    test "flags a head that only names the argument's type" do
+      assert [_] = analyze("def consume!(%Authorization{} = authorization), do: mark(authorization)")
+      assert [_] = analyze("def consume!(%{} = attrs, opts \\\\ []), do: mark(attrs, opts)")
+    end
+
+    test "flags literal clauses followed by a clause that accepts every value" do
+      source = ~S"""
+      defp task!("server") do
+        Server
+      end
+
+      defp task!(name) do
+        log(name)
+      end
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.meta.line == 1
+    end
+
+    test "does NOT flag a bang function named as an atom or captured" do
+      assert analyze("def get!(node, id), do: :erpc.call(node, Remote, :get!, [id])") == []
+      assert analyze("def get!(mod, id), do: apply(mod, :get!, [id])") == []
+      assert analyze("def get_all!(ids), do: Enum.map(ids, &get!/1)") == []
+      assert [_] = analyze("def get!(node, id), do: :erpc.call(node, Remote, :get, [id])")
+    end
+
+    test "does NOT flag encode_to_iodata!/1" do
+      assert analyze("def encode_to_iodata!(term), do: inspect(term)") == []
+      assert [_] = analyze("def encode!(term), do: inspect(term)")
+    end
+
+    test "does NOT flag a function declared with @impl" do
+      source = ~S"""
+      defmodule Encoder do
+        @impl true
+        @spec dump!(term()) :: binary()
+        def dump!(term), do: inspect(term)
+
+        def load!(binary), do: binary
+      end
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.message =~ "load!/1"
     end
   end
 end

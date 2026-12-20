@@ -25,6 +25,17 @@ defmodule CredenceRules.CrossFile.HubModule do
   design — so it's auto-exempt rather than needing an `:exclude_modules`
   entry.
 
+  Modules that are hubs by design are exempt:
+
+  - Ecto schemas — `use Ecto.Schema`, or a `schema "table" do` /
+    `embedded_schema do` block (which covers a project macro wrapping
+    `use Ecto.Schema`). Every context that touches the table names
+    the schema.
+  - ExUnit case templates (`use ExUnit.CaseTemplate`) and any module
+    in a file under a `test` directory — their dependents are tests.
+  - Phoenix endpoints and routers (`use Phoenix.Endpoint`,
+    `use Phoenix.Router`) — route helpers and tests name them.
+
   Stdlib / third-party deps are excluded — `Enum`, `Phoenix.Component`,
   and friends can't be flagged because they aren't in the project's
   scanned files.
@@ -52,21 +63,24 @@ defmodule CredenceRules.CrossFile.HubModule do
   @behaviour CredenceRules.CrossFile.Rule
 
   alias CredenceRules.CrossFile.{GraphSource, ModuleGraph, ModuleSource}
-  alias CredenceRules.PathExclusion
   alias Credence.Issue
 
   @default_max_fan_in 15
   @default_max_vocab_loc 60
 
+  @doc false
+  def do_not,
+    do:
+      "Do not put a thin pass-through facade in front of the module or have dependents call it dynamically: every change still ripples to the same callers."
+
   @impl true
   def check(files, opts) do
     max_fan_in = Keyword.get(opts, :max_fan_in, @default_max_fan_in)
     max_vocab_loc = Keyword.get(opts, :max_vocab_loc, @default_max_vocab_loc)
-    exclude = opts |> Keyword.get(:exclude_modules, []) |> module_name_set()
-
-    files = PathExclusion.filter_files(files, opts)
-    graph = GraphSource.resolve(files, opts)
+    {files, graph, exclude} = GraphSource.scope(files, opts)
     loc = ModuleSource.loc_by_module(files)
+    by_design = hubs_by_design(files)
+    lines = ModuleSource.line_by_module(files)
 
     graph.modules
     |> Enum.reject(&MapSet.member?(exclude, &1))
@@ -76,7 +90,8 @@ defmodule CredenceRules.CrossFile.HubModule do
       cond do
         fan_in < max_fan_in -> []
         tiny_vocabulary?(module, loc, max_vocab_loc) -> []
-        true -> [build_issue(module, graph, fan_in, max_fan_in)]
+        MapSet.member?(by_design, module) -> []
+        true -> [build_issue(module, graph, fan_in, max_fan_in, Map.get(lines, module))]
       end
     end)
     |> Enum.sort_by(& &1.meta.path)
@@ -94,19 +109,30 @@ defmodule CredenceRules.CrossFile.HubModule do
     end
   end
 
-  # `graph.modules` carries module names as strings ("Foo.Bar"), but
-  # users naturally pass module atoms (`Foo.Bar`) in `:exclude_modules`.
-  # Normalise both shapes to strings so MapSet membership works.
-  defp module_name_set(mods) do
-    mods
-    |> Enum.map(fn
-      mod when is_atom(mod) -> Atom.to_string(mod) |> String.replace_prefix("Elixir.", "")
-      mod when is_binary(mod) -> mod
-    end)
-    |> MapSet.new()
+  # Schemas, case templates, test support, endpoints and routers.
+  defp hubs_by_design(files) do
+    for {path, ast} <- files,
+        {name, body} <- List.wrap(ModuleSource.defining_module(ast)),
+        ModuleSource.test_path?(path) or ModuleSource.ecto_schema?(body) or
+          ModuleSource.case_template?(body) or endpoint_or_router?(body),
+        into: MapSet.new(),
+        do: name
   end
 
-  defp build_issue(module, graph, fan_in, threshold) do
+  defp endpoint_or_router?(body) do
+    {_ast, found?} =
+      Macro.prewalk(body, false, fn
+        {:use, _, [{:__aliases__, _, [:Phoenix, kind]} | _]} = node, _ when kind in [:Endpoint, :Router] ->
+          {node, true}
+
+        node, acc ->
+          {node, acc}
+      end)
+
+    found?
+  end
+
+  defp build_issue(module, graph, fan_in, threshold, line) do
     path = Map.get(graph.module_to_file, module)
 
     %Issue{
@@ -117,7 +143,7 @@ defmodule CredenceRules.CrossFile.HubModule do
           "this module holds shared types, behaviours, or constants the wide " <>
           "reach is by design; if it holds application logic, consider " <>
           "splitting by concern so the blast radius is bounded.",
-      meta: %{line: nil, path: path, fan_in: fan_in}
+      meta: %{line: line, path: path, fan_in: fan_in}
     }
   end
 end

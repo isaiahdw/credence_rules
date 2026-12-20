@@ -3,9 +3,9 @@ defmodule CredenceRules.Pattern.BinaryToTermWithoutSafeTest do
 
   alias CredenceRules.Pattern.BinaryToTermWithoutSafe
 
-  defp analyze(source) do
+  defp analyze(source, opts \\ []) do
     {:ok, ast} = Code.string_to_quoted(source)
-    BinaryToTermWithoutSafe.check(ast, [])
+    BinaryToTermWithoutSafe.check(ast, opts)
   end
 
   describe "check/2 — flagged" do
@@ -69,6 +69,39 @@ defmodule CredenceRules.Pattern.BinaryToTermWithoutSafeTest do
       """
 
       assert analyze(source) == []
+    end
+
+    test "does NOT flag a piped call with [:safe]" do
+      assert analyze("payload |> :erlang.binary_to_term([:safe])") == []
+    end
+
+    test "does NOT flag test code" do
+      source = ":erlang.binary_to_term(conn.resp_body)"
+
+      assert analyze(source, source_path: "test/my_app_web/api_test.exs") == []
+      assert analyze(source, source_path: "test/support/api_spec.ex") == []
+      assert [_] = analyze(source, source_path: "lib/my_app_web/api.ex")
+    end
+
+    test "does NOT flag input read from the environment" do
+      assert analyze(~S{System.fetch_env!("PARENT") |> Base.decode64!() |> :erlang.binary_to_term()}) == []
+      assert analyze(~S|:erlang.binary_to_term(Base.decode64!(System.get_env("PARENT")))|) == []
+      assert [_] = analyze(~S{body |> Base.decode64!() |> :erlang.binary_to_term()})
+    end
+  end
+
+  describe "check/2 — message arity" do
+    test "a piped call counts the piped value" do
+      assert [issue] = analyze("payload |> :erlang.binary_to_term()")
+      assert issue.message =~ "binary_to_term/1`"
+
+      assert [issue] = analyze("payload |> :erlang.binary_to_term([:used])")
+      assert issue.message =~ "binary_to_term/2`"
+    end
+
+    test "a capture reports its own arity" do
+      assert [issue] = analyze("Enum.map(payloads, &:erlang.binary_to_term/1)")
+      assert issue.message =~ "binary_to_term/1`"
     end
   end
 end

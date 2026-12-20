@@ -37,6 +37,56 @@ defmodule CredenceRules.Pattern.AlternativeReturnTypesTest do
 
       assert [_] = analyze(source)
     end
+
+    test "names the shapes found" do
+      source = ~S"""
+      def lookup(id) do
+        case do_lookup(id) do
+          {:ok, x} -> {:ok, x}
+          :missing -> nil
+        end
+      end
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.message =~ "returns `{:ok, _}` on some paths and `nil` on others"
+    end
+
+    test "flags an :ok tuple next to the nil of an if without else" do
+      source = ~S"""
+      defp hub_pid(hub) do
+        if pid = get_pid(hub.id) do
+          {:ok, pid}
+        end
+      end
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.message =~ "`{:ok, _}`"
+      assert issue.message =~ "the `nil` of an `if` without `else`"
+    end
+
+    test "flags a three-element :ok tuple next to a naked value" do
+      source = ~S"""
+      def replace(content, learnings) do
+        if changed?(content), do: {:ok, content, learnings}, else: nil
+      end
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.message =~ "`{:ok, _, _}`"
+    end
+
+    test "flags a bare :error next to a written nil" do
+      source = ~S"""
+      def check(x) do
+        if valid?(x), do: nil, else: :error
+      end
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.message =~ "`:error`"
+    end
   end
 
   describe "check/2 — not flagged" do
@@ -84,6 +134,72 @@ defmodule CredenceRules.Pattern.AlternativeReturnTypesTest do
       """
 
       # Function calls are opaque — no classification → not mixed.
+      assert analyze(source) == []
+    end
+
+    test "does NOT flag an atom enum with nil" do
+      source = ~S"""
+      def role(user) do
+        cond do
+          user.admin -> :manage
+          user.member -> :view
+          true -> nil
+        end
+      end
+      """
+
+      assert analyze(source) == []
+    end
+
+    test "does NOT flag tuples tagged with other atoms" do
+      source = ~S"""
+      def source(repo) do
+        if repo, do: {:github, repo}, else: nil
+      end
+      """
+
+      assert analyze(source) == []
+    end
+
+    test "does NOT flag an untagged tuple next to an atom" do
+      source = ~S"""
+      def diff(a, b) do
+        if a == b, do: :unchanged, else: {a, b}
+      end
+      """
+
+      assert analyze(source) == []
+    end
+
+    test "does NOT flag {reply, state} returns whose reply is :ok" do
+      source = ~S"""
+      def handle(request, state) do
+        case request do
+          :flush -> {:ok, state}
+          :count -> {state.count, state}
+        end
+      end
+      """
+
+      assert analyze(source) == []
+    end
+
+    test "does NOT flag a bare :ok next to the nil of an if without else" do
+      source = ~S"""
+      defp configure do
+        case current() do
+          :set ->
+            :ok
+
+          _ ->
+            if stale?() do
+              reset()
+              :ok
+            end
+        end
+      end
+      """
+
       assert analyze(source) == []
     end
   end

@@ -24,7 +24,7 @@ defmodule CredenceRules.FindingAgentFieldsTest do
     test "returns the @carve_outs list for rules that define it" do
       list = Finding.carve_outs_for(:iosp_predicate_side_effects)
       assert is_list(list)
-      assert length(list) > 0
+      assert list != []
       # Each entry is a string describing a known exemption case
       Enum.each(list, &assert(is_binary(&1)))
     end
@@ -174,6 +174,26 @@ defmodule CredenceRules.FindingAgentFieldsTest do
           nil -> Application.delete_env(:credence_rules, :docs_url_base)
           v -> Application.put_env(:credence_rules, :docs_url_base, v)
         end
+      end
+    end
+  end
+
+  describe "do_not_for/1" do
+    test "returns the @do_not text for a rule that defines it" do
+      assert Finding.do_not_for(:non_assertive_map_access) =~ "Map.get"
+    end
+
+    test "returns nil for an unknown rule" do
+      assert Finding.do_not_for(:not_a_real_rule) == nil
+    end
+
+    test "every @do_not is one sentence that opens with `Do not`" do
+      for rule <- CredenceRules.rules() ++ CredenceRules.cross_file_rules(),
+          function_exported?(rule, :do_not, 0),
+          text = rule.do_not(),
+          is_binary(text) do
+        assert text =~ ~r/\ADo not /, inspect(rule)
+        refute text =~ "\n", inspect(rule)
       end
     end
   end

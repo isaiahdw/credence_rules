@@ -42,6 +42,8 @@ defmodule CredenceRules.Pattern.AssertMatchQuestion do
 
   use CredenceRules.Rule
 
+  @do_not "Do not bind the `match?/2` result to a variable or compare it with `== true`: the failure message still does not show the value."
+
   @impl true
   def priority, do: 240
 

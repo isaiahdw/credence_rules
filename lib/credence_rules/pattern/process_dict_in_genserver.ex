@@ -54,58 +54,59 @@ defmodule CredenceRules.Pattern.ProcessDictInGenServer do
   Process dictionary use that ISN'T state — e.g. setting `Logger.metadata`
   via its own API, or `:proc_lib`'s ancestor tracking — is not detected
   here because it doesn't go through `Process.put/get`.
+
+  A `Process.put/2` or `Process.delete/1` on a literal key that the
+  module never reads with `Process.get` is not flagged: the entry is a
+  tag for other processes to find through `Process.info/2`, not state
+  the server keeps for itself.
+
+      def init(arg) do
+        Process.put(:io_proxy, true)
+        {:ok, arg}
+      end
   """
 
   use CredenceRules.Rule
+
+  @do_not "Do not swap to `:erlang.put/2` and `:erlang.get/1` or move the calls into a helper module: the state still lives in the process dictionary."
+
+  alias CredenceRules.OtpModule
 
   @impl true
   def priority, do: 430
 
   @impl true
-  def check(ast, _opts) do
-    {_ast, issues} =
-      Macro.prewalk(ast, [], fn
-        {:defmodule, _meta, [_alias, [{:do, body}]]} = node, acc ->
-          if uses_genserver?(body),
-            do: {node, scan_for_proc_dict(body) ++ acc},
-            else: {node, acc}
-
-        node, acc ->
-          {node, acc}
-      end)
-
-    issues
-    |> Enum.uniq_by(& &1.meta.line)
-    |> Enum.sort_by(& &1.meta.line)
-  end
-
-  defp uses_genserver?(body) do
-    stmts =
-      case body do
-        {:__block__, _, list} -> list
-        single -> [single]
-      end
-
-    Enum.any?(stmts, fn
-      {:use, _, [{:__aliases__, _, [:GenServer]}]} -> true
-      {:use, _, [{:__aliases__, _, [:GenServer]}, _opts]} -> true
-      _ -> false
-    end)
-  end
+  def check(ast, _opts), do: OtpModule.scan_genserver_modules(ast, &scan_for_proc_dict/1)
 
   defp scan_for_proc_dict(body) do
-    {_ast, issues} =
+    {_ast, calls} =
       Macro.prewalk(body, [], fn
-        {{:., _, [{:__aliases__, _, [:Process]}, fun]}, meta, _args} = node, acc
-        when fun in [:put, :get, :delete] ->
-          {node, [build_issue(meta, fun) | acc]}
+        {{:., _, [{:__aliases__, _, [:Process]}, fun]}, meta, args} = node, acc
+        when fun in [:put, :get, :delete] and is_list(args) ->
+          {node, [{fun, meta, List.first(args)} | acc]}
 
         node, acc ->
           {node, acc}
       end)
 
-    Enum.reverse(issues)
+    read_keys = for {:get, _meta, key} <- calls, do: key
+
+    for {fun, meta, key} <- Enum.reverse(calls), fun == :get or read?(key, read_keys) do
+      build_issue(meta, fun)
+    end
   end
+
+  # A written key is read back when a `Process.get` names the same
+  # literal, names a computed key, or takes no key. A computed key is
+  # read back by any `Process.get`.
+  defp read?(key, read_keys) do
+    if literal?(key),
+      do: Enum.any?(read_keys, &(&1 == key or not literal?(&1))),
+      else: read_keys != []
+  end
+
+  defp literal?(nil), do: false
+  defp literal?(key), do: is_atom(key) or is_binary(key) or is_number(key)
 
   defp build_issue(meta, fun) do
     %Issue{

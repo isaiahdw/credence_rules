@@ -35,6 +35,8 @@ defmodule CredenceRules.Pattern.NoTriviallyTruthyAssertion do
 
   use CredenceRules.Rule
 
+  @do_not "Do not swap in another always-true form (`assert 1 == 1`, `assert :passed`, `assert is_atom(:ok)`): the assertion still cannot fail."
+
   # Atoms that always pass `assert` because they're truthy. Most ExUnit
   # tests treat `assert :ok` as a stand-in for "the call succeeded" —
   # but `:ok` literally cannot fail.

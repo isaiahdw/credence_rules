@@ -272,4 +272,106 @@ defmodule CredenceRules.Pattern.RealExternalClientInTestTest do
       assert [] = analyze(source)
     end
   end
+
+  describe "check/2 — functions that send no request" do
+    test "skips Req.default_options, Finch.build and Finch.get_pool_status" do
+      source = ~S"""
+      defmodule MyApp.HTTPTest do
+        use ExUnit.Case
+
+        test "reads the options" do
+          previous = Req.default_options()
+          request = Finch.build(:get, url)
+          assert {:ok, [_pool]} = Finch.get_pool_status(MyApp.Finch, url)
+          assert Req.new(base_url: url)
+        end
+      end
+      """
+
+      assert analyze(source) == []
+    end
+
+    test "skips Req.Test" do
+      source = ~S"""
+      defmodule MyApp.RuntimeTest do
+        use ExUnit.Case
+
+        test "connects" do
+          Req.Test.allow(MyApp.Client, self(), pid)
+          Req.Test.stub(MyApp.Client, fn conn -> Req.Test.json(conn, %{}) end)
+        end
+      end
+      """
+
+      assert analyze(source) == []
+    end
+
+    test "skips a project module that ends in a client name" do
+      source = ~S"""
+      defmodule MyApp.S3Test do
+        use ExUnit.Case
+
+        test "streams" do
+          MyApp.Request.Req.request(:get, url)
+        end
+      end
+      """
+
+      assert analyze(source) == []
+    end
+
+    test "flags the request next to the calls that send nothing" do
+      source = ~S"""
+      defmodule MyApp.HTTPTest do
+        use ExUnit.Case
+
+        test "streams" do
+          request = Finch.build(:get, url)
+          Finch.stream(request, MyApp.Finch, nil, fn _, acc -> acc end)
+          Mint.HTTP.request(conn, "GET", "/", [], nil)
+        end
+      end
+      """
+
+      assert [issue] = analyze(source)
+      assert Enum.sort(issue.meta.calls) == ["Finch.stream", "Mint.HTTP.request"]
+    end
+  end
+
+  describe "check/2 — loopback servers" do
+    test "skips a file that names a loopback URL" do
+      for url <- [~S|"http://localhost:#{port}/"|, ~S|"http://127.0.0.1:4002/status"|] do
+        source = """
+        defmodule MyApp.TelemetryTest do
+          use ExUnit.Case
+
+          setup do
+            port = start_server()
+            %{url: #{url}}
+          end
+
+          test "tags the response", %{url: url} do
+            assert {:ok, _} = Req.request(url: url)
+          end
+        end
+        """
+
+        assert analyze(source) == [], "expected to skip #{url}"
+      end
+    end
+
+    test "flags a request to a host that only starts with localhost" do
+      source = ~S"""
+      defmodule MyApp.TelemetryTest do
+        use ExUnit.Case
+
+        test "tags the response" do
+          assert {:ok, _} = Req.get("https://localhost.example.com/")
+        end
+      end
+      """
+
+      assert [_] = analyze(source)
+    end
+  end
 end

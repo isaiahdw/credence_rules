@@ -225,6 +225,40 @@ defmodule CredenceRules.Pattern.TruthyGuardNonBooleanTest do
       assert [] = analyze(source)
     end
 
+    test "project guards and macro guards" do
+      source = ~S"""
+      defmodule M do
+        def visit(cell) when is_cell(cell), do: :cell
+        def visit(record) when Record.is_record(record, :xmlText), do: :text
+        def visit(map) when is_non_struct_map(map), do: :map
+        def visit(list) when is_many(list) and length(list) > 2, do: :many
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+
+    test "several when clauses that are each boolean" do
+      source = ~S"""
+      defmodule M do
+        def kind(x) when is_atom(x) when is_binary(x), do: :name
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+
+    test "flags a value read in one of several when clauses" do
+      source = ~S"""
+      defmodule M do
+        def kind(x) when is_atom(x) when x, do: :name
+      end
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.message =~ "when x`"
+    end
+
     test "def without a guard" do
       source = ~S"""
       defmodule M do

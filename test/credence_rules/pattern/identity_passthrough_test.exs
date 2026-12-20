@@ -8,6 +8,54 @@ defmodule CredenceRules.Pattern.IdentityPassthroughTest do
     IdentityPassthrough.check(ast, source: source)
   end
 
+  describe "check/2 — projections and exhaustiveness" do
+    test "ignores map patterns, which drop the other keys" do
+      source = ~S"""
+      case x do
+        %{a: a} -> %{a: a}
+        %{b: b} -> %{b: b}
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+
+    test "ignores struct patterns" do
+      source = ~S"""
+      case x do
+        %User{id: id} -> %User{id: id}
+        other -> other
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+
+    test "notes the CaseClauseError difference without a catch-all clause" do
+      source = ~S"""
+      case x do
+        {:ok, v} -> {:ok, v}
+        {:error, e} -> {:error, e}
+      end
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.message =~ "CaseClauseError"
+    end
+
+    test "omits the note when a catch-all clause is present" do
+      source = ~S"""
+      case x do
+        {:ok, v} -> {:ok, v}
+        other -> other
+      end
+      """
+
+      assert [issue] = analyze(source)
+      refute issue.message =~ "CaseClauseError"
+    end
+  end
+
   describe "check/2 — flagged" do
     test "flags ok/error rewrap" do
       source = ~S"""

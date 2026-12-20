@@ -30,8 +30,8 @@ defmodule CredenceRules.Pattern.WildcardImportTest do
     end
 
     test "flags multi-segment module aliases" do
-      assert [_] = analyze("import Ecto.Query")
-      assert [_] = analyze("import Phoenix.LiveView.Helpers")
+      assert [_] = analyze("import MyAppWeb.SessionHelpers")
+      assert [_] = analyze("import MyApp.Accounts.Query")
     end
 
     test "fires inside a module body" do
@@ -74,6 +74,48 @@ defmodule CredenceRules.Pattern.WildcardImportTest do
       """
 
       assert [] = analyze(source)
+    end
+
+    test "ignores an import inside a function body" do
+      source = ~S"""
+      defmodule M do
+        import Logger
+
+        def go do
+          import Integer
+          is_odd(1)
+        end
+      end
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.meta.line == 2
+    end
+
+    test "ignores modules that are a DSL" do
+      for module <- ~w(Config Bitwise Record Ecto.Query Ecto.Changeset Plug.Conn Plug.Test Mox Mock) do
+        assert [] = analyze("import #{module}")
+      end
+
+      assert [] = analyze("import Phoenix.Component")
+      assert [] = analyze("import Phoenix.LiveViewTest")
+      assert [] = analyze("import Swoosh.TestAssertions")
+      assert [_] = analyze("import Ecto.Queryable")
+      assert [_] = analyze("import MyApp.Plug.Conn")
+      assert [_] = analyze("import Phoenix.Controller")
+    end
+
+    test "ignores modules under ExUnit" do
+      assert [] = analyze("import ExUnit.CaptureLog")
+      assert [] = analyze("import ExUnit.Assertions")
+      assert [_] = analyze("import ExUnitHelpers")
+    end
+
+    test "ignores a multi-alias import when every module is a DSL" do
+      assert [] = analyze("import Plug.{Conn, Test}")
+      assert [] = analyze("import ExUnit.{Assertions, Callbacks}")
+      assert [_] = analyze("import MyApp.{Factory, TestHelpers}")
+      assert [_] = analyze("import Plug.{Conn, Router}")
     end
 
     test "ignores plain function calls and aliases" do

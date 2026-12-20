@@ -3,7 +3,7 @@ defmodule Mix.Tasks.Credence.Check.Formatter do
   Dispatch shim — picks the right formatter module for the requested
   output format and delegates to `render/2`.
 
-  Supported formats: `:text` (default), `:github`, `:ai`.
+  Supported formats: `:text` (default), `:github`, `:ai`, `:sarif`.
 
   Each formatter exports `render(report, opts)` and returns the full
   stdout payload as a single string. The Mix task is responsible for
@@ -11,18 +11,19 @@ defmodule Mix.Tasks.Credence.Check.Formatter do
   """
 
   alias CredenceRules.Score
-  alias Mix.Tasks.Credence.Check.Formatter.{Ai, Github, Text}
+  alias Mix.Tasks.Credence.Check.Formatter.{Ai, Github, Sarif, Text}
 
   @type issue :: %{path: String.t(), rule: atom(), message: String.t(), line: pos_integer() | nil}
 
   @type report :: %{
+          optional(:changed) => %{base: String.t(), merge_base: String.t(), files: non_neg_integer()} | nil,
           issues: [issue],
           score: Score.t(),
           files: [String.t()],
           strict?: boolean()
         }
 
-  @formats [:text, :github, :ai]
+  @formats [:text, :github, :ai, :sarif]
   # User-facing aliases that map to a canonical format. `:json` is an
   # alias for `:ai` so non-AI consumers wanting structured output find
   # what they expect.
@@ -72,6 +73,7 @@ defmodule Mix.Tasks.Credence.Check.Formatter do
   def render(:text, report), do: Text.render(report)
   def render(:github, report), do: Github.render(report)
   def render(:ai, report), do: Ai.render(report)
+  def render(:sarif, report), do: Sarif.render(report)
 
   defp format_list do
     alias_strings = Enum.map(@aliases, fn {alias_atom, _} -> Atom.to_string(alias_atom) end)

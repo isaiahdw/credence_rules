@@ -20,22 +20,26 @@ defmodule CredenceRules.Pattern.RepeatedCaseArmBody do
         _ -> {:error, :unknown}
       end
 
-  Or, if the patterns are more varied:
-
-      case status do
-        :pending -> ok_empty()
-        :running -> ok_empty()
-        # …if patterns can't be merged into a single clause, at
-        # least extract the body so the duplication has a name.
-      end
-
   ## Detection
 
   Within one `case` expression, group `do` arms by their **exact**
   body (source position stripped, but structure, literals, AND
-  variables preserved). Flag any cluster with 2+ arms — minus the
-  wildcard `_` clause, which is by convention the "fallthrough" arm
-  and often legitimately shares a body with a specific arm.
+  variables preserved) and by the shape of their pattern. Flag any
+  cluster with 2+ arms.
+
+  Two patterns have the same shape when they differ only in literals
+  (`{:error, :user, changeset, _}` and
+  `{:error, :organization, changeset, _}`), which is what lets them
+  merge into one clause with a guard.
+
+  ## Not flagged
+
+  - Arms whose patterns differ in structure (`{:ok, []}` and
+    `{:exit, _reason}`, or two patterns over different record or AST
+    shapes): no single pattern or guard covers both.
+  - The catch-all arm, `_` or `_name`: it falls through by convention
+    and often shares a body with a specific arm that has to come
+    first.
 
   Only the `do:` arms are scanned. `rescue` / `catch` / `after`
   clauses in `try` blocks are out of scope for this rule (their
@@ -71,6 +75,10 @@ defmodule CredenceRules.Pattern.RepeatedCaseArmBody do
 
   use CredenceRules.Rule
 
+  @do_not "Do not reorder statements in one arm so the bodies differ: the arms still do the same thing."
+
+  @supersedes [:repeated_subtree_in_function, :repeated_subtree_in_module]
+
   alias CredenceRules.{AstKeyword, AstNormalize}
 
   @impl true
@@ -94,7 +102,7 @@ defmodule CredenceRules.Pattern.RepeatedCaseArmBody do
       end)
 
     issues
-    |> Enum.uniq_by(&{&1.meta.line, &1.meta[:cluster]})
+    |> Enum.uniq_by(&{&1.meta.line, Map.get(&1.meta, :cluster)})
     |> Enum.sort_by(& &1.meta.line)
   end
 
@@ -105,9 +113,9 @@ defmodule CredenceRules.Pattern.RepeatedCaseArmBody do
     |> Enum.filter(&match?({:->, _, [_pat, _body]}, &1))
     |> Enum.reject(&wildcard_clause?/1)
     |> Enum.filter(fn {:->, _, [_pat, body]} -> AstNormalize.meaningful?(body, @body_min_nodes) end)
-    |> Enum.group_by(fn {:->, _, [_pat, body]} -> body_key(body) end)
+    |> Enum.group_by(fn {:->, _, [pattern, body]} -> {body_key(body), pattern_shape(pattern)} end)
     |> Enum.filter(fn {_hash, arms} -> match?([_, _ | _], arms) end)
-    |> Enum.map(fn {hash, dup_arms} ->
+    |> Enum.map(fn {{hash, _shape}, dup_arms} ->
       first_line =
         dup_arms
         |> Enum.map(fn {:->, m, _} -> Keyword.get(m, :line) end)
@@ -118,8 +126,32 @@ defmodule CredenceRules.Pattern.RepeatedCaseArmBody do
     end)
   end
 
-  defp wildcard_clause?({:->, _, [[{:_, _, ctx}], _body]}) when is_atom(ctx), do: true
+  defp wildcard_clause?({:->, _, [[{name, _, ctx}], _body]}) when is_atom(name) and is_atom(ctx),
+    do: discard?(name)
+
   defp wildcard_clause?(_), do: false
+
+  defp discard?(name), do: name |> Atom.to_string() |> String.starts_with?("_")
+
+  # The pattern with every literal replaced by a placeholder and every
+  # `_name` by `_`. Map keys, call names and bound variables are kept:
+  # two patterns with one shape differ in literals only.
+  defp pattern_shape({:%{}, _, pairs}), do: {:%{}, Enum.map(pairs, &pair_shape/1)}
+
+  defp pattern_shape({name, _, ctx}) when is_atom(name) and is_atom(ctx),
+    do: if(discard?(name), do: :_, else: {:var, name})
+
+  defp pattern_shape({callee, _, args}) when is_list(args),
+    do: {:call, strip_meta(callee), Enum.map(args, &pattern_shape/1)}
+
+  defp pattern_shape({left, right}), do: {pattern_shape(left), pattern_shape(right)}
+  defp pattern_shape(list) when is_list(list), do: Enum.map(list, &pattern_shape/1)
+  defp pattern_shape(_literal), do: :literal
+
+  defp pair_shape({key, value}), do: {strip_meta(key), pattern_shape(value)}
+  defp pair_shape(other), do: pattern_shape(other)
+
+  defp strip_meta(ast), do: Macro.prewalk(ast, &Macro.update_meta(&1, fn _meta -> [] end))
 
   # Two arms cluster only when their bodies are *identical* — same
   # structure, same literals, AND same variables — so they can actually
@@ -134,7 +166,7 @@ defmodule CredenceRules.Pattern.RepeatedCaseArmBody do
   # false "duplicates".)
   defp body_key(body) do
     body
-    |> Macro.prewalk(fn node -> Macro.update_meta(node, fn _ -> [] end) end)
+    |> strip_meta()
     |> :erlang.phash2()
   end
 
@@ -144,8 +176,8 @@ defmodule CredenceRules.Pattern.RepeatedCaseArmBody do
       message:
         "#{arm_count} `case` clauses share the same body. Merge with a guard " <>
           "(`pat1 when pat1 in [a, b] -> body`) or extract the body so the " <>
-          "duplication has a name. The wildcard `_` arm is exempt — by " <>
-          "convention it falls through.",
+          "duplication has a name. The catch-all arm (`_` or `_name`) is " <>
+          "exempt — by convention it falls through.",
       meta: %{line: line, cluster: cluster_hash}
     }
   end

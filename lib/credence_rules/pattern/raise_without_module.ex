@@ -41,15 +41,37 @@ defmodule CredenceRules.Pattern.RaiseWithoutModule do
   - `raise SomeError, key: value` (module + opts form)
   - `raise variable` (re-raising a captured exception)
   - `raise build_exception(...)` (building an exception by call)
+  - test files (a `test` directory or `*_test.exs`), where a string
+    raise is a test double's failure or a helper's timeout
+  - `.exs` scripts (`config/*.exs`, `mix.exs`, release and migration
+    scripts): the raise aborts the script and has no caller to rescue
+    it
   """
 
   use CredenceRules.Rule
+
+  @confidence :medium
+
+  @do_not "Do not spell it `raise RuntimeError, \"...\"` or bind the message to a variable first: the failure is still a generic `RuntimeError`."
+
+  alias CredenceRules.TestPath
 
   @impl true
   def priority, do: 500
 
   @impl true
-  def check(ast, _opts) do
+  def check(ast, opts) do
+    if TestPath.test_file?(opts) or script?(opts), do: [], else: scan(ast)
+  end
+
+  defp script?(opts) do
+    case Keyword.get(opts, :source_path) do
+      path when is_binary(path) -> String.ends_with?(path, ".exs")
+      _ -> false
+    end
+  end
+
+  defp scan(ast) do
     {_ast, issues} =
       Macro.prewalk(ast, [], fn
         {:raise, meta, [arg]} = node, acc ->

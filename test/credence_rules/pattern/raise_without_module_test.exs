@@ -3,9 +3,9 @@ defmodule CredenceRules.Pattern.RaiseWithoutModuleTest do
 
   alias CredenceRules.Pattern.RaiseWithoutModule
 
-  defp analyze(source) do
+  defp analyze(source, opts \\ []) do
     {:ok, ast} = Code.string_to_quoted(source)
-    RaiseWithoutModule.check(ast, source: source)
+    RaiseWithoutModule.check(ast, [source: source] ++ opts)
   end
 
   describe "check/2 — flagged" do
@@ -86,6 +86,22 @@ defmodule CredenceRules.Pattern.RaiseWithoutModuleTest do
 
     test "ignores `raise build_exception(...)`" do
       assert [] = analyze("raise build_exception(id)")
+    end
+
+    test "ignores test files" do
+      source = ~S(raise "store is down")
+
+      assert [_] = analyze(source, source_path: "lib/my_app/store.ex")
+      assert [] = analyze(source, source_path: "test/my_app/store_test.exs")
+      assert [] = analyze(source, source_path: "test/support/fake_store.ex")
+    end
+
+    test "ignores .exs scripts" do
+      source = ~S(raise "MY_APP_MODE must be web or worker")
+
+      assert [_] = analyze(source, source_path: "lib/my_app/config.ex")
+      assert [] = analyze(source, source_path: "config/runtime.exs")
+      assert [] = analyze(source, source_path: "rel/overlays/bin/start.exs")
     end
 
     test "ignores plain function calls" do

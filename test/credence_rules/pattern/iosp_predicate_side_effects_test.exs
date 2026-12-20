@@ -440,4 +440,87 @@ defmodule CredenceRules.Pattern.IospPredicateSideEffectsTest do
       assert [_] = analyze(source)
     end
   end
+
+  describe "check/2 — standard library names and aliases" do
+    test "ignores a project module whose last segment is File" do
+      source = ~S"""
+      defmodule MyAppWeb.FileComponent do
+        alias MyApp.FileSystem
+
+        defp regular?(file, info) do
+          FileSystem.File.dir?(file) == false and info.exists
+        end
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+
+    test "ignores File when the module aliases another File" do
+      source = ~S"""
+      defmodule MyAppWeb.FileComponent do
+        alias MyApp.FileSystem.File
+
+        defp stale?(file), do: File.read(file) == :error
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+
+    test "flags the standard library File, bare or as Elixir.File" do
+      source = ~S"""
+      defmodule MyApp.Cache do
+        defp stale?(path), do: File.read(path) == :error
+        defp empty?(path), do: Elixir.File.read(path) == {:ok, ""}
+      end
+      """
+
+      assert [first, second] = analyze(source)
+      assert first.meta.function == :stale?
+      assert second.meta.function == :empty?
+    end
+  end
+
+  describe "check/2 — filesystem probes" do
+    test "skips a predicate that only asks the filesystem" do
+      source = ~S"""
+      defmodule MyApp.Config do
+        def path?(path), do: File.exists?(path)
+
+        defp writable_dir?(path) do
+          case File.stat(path) do
+            {:ok, %{type: :directory, access: access}} when access in [:read_write, :write] -> true
+            _ -> false
+          end
+        end
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+
+    test "flags a predicate that reads or writes a file" do
+      source = ~S"""
+      defmodule MyApp.Config do
+        def configured?(path), do: File.exists?(path) and File.read!(path) != ""
+      end
+      """
+
+      assert [_] = analyze(source)
+    end
+  end
+
+  describe "check/2 — test code" do
+    test "skips predicates in test files" do
+      source = ~S"""
+      defmodule MyAppWeb.EmailControllerTest do
+        defp verified?(email), do: Repo.get!(Email, email.id).verified
+      end
+      """
+
+      assert [] = analyze(source, source_path: "test/my_app_web/email_controller_test.exs")
+      assert [_] = analyze(source, source_path: "lib/my_app_web/email_controller.ex")
+    end
+  end
 end

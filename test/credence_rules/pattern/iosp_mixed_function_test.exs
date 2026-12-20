@@ -138,6 +138,35 @@ defmodule CredenceRules.Pattern.IospMixedFunctionTest do
       assert [] = analyze(source)
     end
 
+    test "counts standard library module calls, not Erlang or local calls" do
+      body = fn fetch, check, start ->
+        """
+        def start(_type, _args) do
+          if #{fetch}("PORT") do
+            case #{check}(Extra) do
+              true ->
+                if #{start}(children(), strategy: :one_for_one) do
+                  cond do
+                    ready?() -> :ok
+                    true -> :error
+                  end
+                end
+
+              false ->
+                :error
+            end
+          end
+        end
+        """
+      end
+
+      assert [issue] = analyze(body.("System.get_env", "Code.ensure_loaded?", "Supervisor.start_link"))
+      assert issue.meta.user_calls == 3
+      assert issue.message =~ "3 module calls"
+
+      assert [] = analyze(body.(":os.getenv", ":code.ensure_loaded", "start_link"))
+    end
+
     test "ignores a flat protocol parser (single dispatch, linear steps)" do
       # The whole body is one top-level `case`; its happy arm runs the
       # protocol steps top-to-bottom. 4 user calls + 3 control-flow, but

@@ -93,4 +93,46 @@ defmodule CredenceRules.Pattern.ManagerServiceModuleNameTest do
                )
     end
   end
+
+  describe "check/2 — Phoenix helpers, test code, logger handlers" do
+    test "does NOT flag the generated ErrorHelpers module" do
+      assert [] = analyze("defmodule MyAppWeb.ErrorHelpers do\n  def translate(e), do: e\nend\n")
+    end
+
+    test "does NOT flag a *Helpers module under a *Web namespace" do
+      assert [] = analyze("defmodule MyAppWeb.ViewHelpers do\n  def f, do: 1\nend\n")
+      assert [] = analyze("defmodule MyAppWeb.Helpers.AdminHelpers do\n  def f, do: 1\nend\n")
+    end
+
+    test "flags a *Helpers module outside a *Web namespace" do
+      assert [_] = analyze("defmodule MyApp.RepoHelpers do\n  def f, do: 1\nend\n")
+    end
+
+    test "flags another suffix under a *Web namespace" do
+      assert [_] = analyze("defmodule MyAppWeb.SessionManager do\n  def f, do: 1\nend\n")
+    end
+
+    test "does NOT flag a module in a test file" do
+      source = "defmodule MyApp.TestHelpers do\n  def f, do: 1\nend\n"
+
+      assert [] = analyze(source, source_path: "test/support/test_helpers.ex")
+      assert [_] = analyze(source, source_path: "lib/my_app/test_helpers.ex")
+    end
+
+    test "does NOT flag a :logger handler" do
+      source = ~S"""
+      defmodule MyApp.LoggerGLHandler do
+        def log(%{meta: meta} = event, %{formatter: formatter}) do
+          send(meta.gl, {event, formatter})
+        end
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+
+    test "flags a Handler module without log/2" do
+      assert [_] = analyze("defmodule MyApp.Proxy.Handler do\n  def serve(conn), do: conn\nend\n")
+    end
+  end
 end

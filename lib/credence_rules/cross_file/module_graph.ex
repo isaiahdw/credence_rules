@@ -5,7 +5,8 @@
 defmodule CredenceRules.CrossFile.ModuleGraph do
   @moduledoc """
   Shared module dependency graph builder for cross-file coupling
-  rules (`CircularDependency`, `ModuleInstability`, `HubModule`).
+  rules (`CircularDependency`, `ModuleInstability`, `HubModule`,
+  `LayerViolation`).
 
   Walks every file's AST, extracts the defining module plus every
   module it references, and produces a directed graph plus reverse
@@ -29,6 +30,12 @@ defmodule CredenceRules.CrossFile.ModuleGraph do
   typespecs (`@spec foo() :: Foo.t()`) all share. Self-references
   (a module referencing itself) are filtered out.
 
+  A reference whose first segment is the short name of an `alias` in
+  the same file is expanded against that alias: after
+  `alias MyAppWeb.Xml`, `Xml.Sitemap.document()` is a reference to
+  `MyAppWeb.Xml.Sitemap`. `alias Foo.Bar, as: B` and the grouped form
+  `alias Foo.{Bar, Baz}` are expanded the same way.
+
   ## Build cost
 
   O(total AST nodes across files). Built once per `mix credence.check`
@@ -45,6 +52,8 @@ defmodule CredenceRules.CrossFile.ModuleGraph do
           reverse: edges(),
           module_to_file: %{module_name() => Path.t()}
         }
+
+  alias CredenceRules.AstKeyword
 
   defstruct modules: MapSet.new(),
             forward: %{},
@@ -218,6 +227,8 @@ defmodule CredenceRules.CrossFile.ModuleGraph do
   defp segment_to_string(_), do: nil
 
   defp collect_references(ast) do
+    aliases = collect_aliases(ast)
+
     {_ast, names} =
       Macro.prewalk(ast, [], fn
         # Grouped-alias form: `alias Foo.Bar.{Baz, Qux}` parses as
@@ -241,7 +252,7 @@ defmodule CredenceRules.CrossFile.ModuleGraph do
         {:__aliases__, _, segments} = node, acc when is_list(segments) ->
           case module_name(node) do
             nil -> {node, acc}
-            name -> {node, [name | acc]}
+            name -> {node, [resolve_alias(name, aliases) | acc]}
           end
 
         node, acc ->
@@ -249,6 +260,49 @@ defmodule CredenceRules.CrossFile.ModuleGraph do
       end)
 
     names |> Enum.uniq() |> Enum.sort()
+  end
+
+  # `short name => full name` for every `alias` in the file. Aliases
+  # are lexically scoped; one map per file is enough for a file that
+  # defines one module.
+  defp collect_aliases(ast) do
+    {_ast, aliases} =
+      Macro.prewalk(ast, %{}, fn
+        {:alias, _, [{{:., _, [{:__aliases__, _, prefix_segs}, :{}]}, _, children} | _]} = node, acc
+        when is_list(prefix_segs) and is_list(children) ->
+          expanded = expand_grouped_alias(prefix_segs, children)
+          {node, Enum.reduce(expanded, acc, &put_alias(&2, &1, nil))}
+
+        {:alias, _, [target]} = node, acc ->
+          {node, put_alias(acc, module_name(target), nil)}
+
+        {:alias, _, [target, opts]} = node, acc when is_list(opts) ->
+          {node, put_alias(acc, module_name(target), module_name(AstKeyword.get(opts, :as)))}
+
+        node, acc ->
+          {node, acc}
+      end)
+
+    aliases
+  end
+
+  defp put_alias(aliases, nil, _as), do: aliases
+
+  defp put_alias(aliases, full, nil),
+    do: put_alias(aliases, full, full |> String.split(".") |> List.last())
+
+  defp put_alias(aliases, full, as), do: Map.put(aliases, as, resolve_alias(full, aliases))
+
+  # `Xml.Sitemap` under `alias MyAppWeb.Xml` → `MyAppWeb.Xml.Sitemap`.
+  # A single-segment name is left alone: the `alias` line itself
+  # already references the full module.
+  defp resolve_alias(name, aliases) do
+    with [first, rest] <- String.split(name, ".", parts: 2),
+         {:ok, full} <- Map.fetch(aliases, first) do
+      full <> "." <> rest
+    else
+      _ -> name
+    end
   end
 
   # `Foo.Bar.{Baz, Qux}` → ["Foo.Bar.Baz", "Foo.Bar.Qux"]. Drops

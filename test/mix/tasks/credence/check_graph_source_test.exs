@@ -99,8 +99,7 @@ defmodule Mix.Tasks.Credence.Check.GraphSourceTest do
       # versa) — too circumstantial. Easier: drive a no-op source
       # and just confirm no crash. The unit test above proves
       # the merge order; this confirms threading is wired up.
-      issues = Analyser.analyse_source("x = 1", graph_source: :beam)
-      assert is_list(issues)
+      assert Analyser.analyse_source("x = 1", graph_source: :beam) == []
     end
 
     test "cross-file phase: CLI graph_source wins over :rule_opts graph_source" do

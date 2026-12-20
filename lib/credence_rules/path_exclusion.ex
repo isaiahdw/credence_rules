@@ -23,9 +23,7 @@ defmodule CredenceRules.PathExclusion do
   cross-file rules, `filter_files/2` filters the `{path, ast}`
   list before the rule sees it.
 
-  All four cross-file rules support it —
-  `cross_file_duplicate_block`, `circular_module_dependency`,
-  `hub_module`, and `module_instability`. Generated code is the
+  Every cross-file rule supports it. Generated code is the
   usual reason to reach for it: a compiled data model where every
   module references shared struct modules and a registry
   references all of them produces a real cycle and real fan-in,

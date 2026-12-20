@@ -150,6 +150,8 @@ defmodule CredenceRules.Pattern.OversizedMessageHandlerModule do
     "Modules whose handler count reflects per-instance state pieces, not multiple concerns — raise :max_handlers per project."
   ]
 
+  @do_not "Do not fold the clauses into one handler with a large `case`, or forward them to private clauses in the same module: the module still owns every concern."
+
   @default_max_handlers 20
 
   @handler_specs [
@@ -186,7 +188,7 @@ defmodule CredenceRules.Pattern.OversizedMessageHandlerModule do
                   {node, acc}
                 else
                   counts = count_handlers(body)
-                  total = Enum.reduce(counts, 0, fn {_kind, n}, acc -> acc + n end)
+                  total = Enum.sum_by(counts, fn {_kind, n} -> n end)
 
                   if total > max_handlers,
                     do: {node, [build_issue(meta, total, max_handlers, counts, line_count) | acc]},

@@ -52,6 +52,45 @@ defmodule CredenceRules.Pattern.ObviousCommentTest do
   end
 
   describe "check/2 — not flagged" do
+    test "ignores a comment that gives its reason after `so`" do
+      assert [] = analyze("# Verify the new email so it can become primary\n:ok")
+      assert [] = analyze("# Set a different runtime, so there are no defaults\n:ok")
+      assert [_] = analyze("# Verify the new email\n:ok")
+    end
+
+    test "ignores the first line of a multi-line comment" do
+      source = """
+      # Set a higher stacktrace during development.
+      # Building large stacktraces is slow in production.
+      config :phoenix, :stacktrace_depth, 20
+      """
+
+      assert [] = analyze(source)
+    end
+
+    test "ignores an obvious-shaped line inside a multi-line comment" do
+      source = """
+      # Children are merged by tag.
+      # Convert the content of a node into a map.
+      :ok
+      """
+
+      assert [] = analyze(source)
+    end
+
+    test "flags a one-line comment separated from other comments" do
+      source = """
+      # Children are merged by tag.
+      merged = merge(children)
+
+      # Convert the content of a node
+      to_map(merged)
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.meta.line == 4
+    end
+
     test "ignores comments with technical detail" do
       assert [] = analyze("# Fetch the connection, blocking up to 5s\n:ok")
       assert [] = analyze("# Get the value because the cache is cold\n:ok")

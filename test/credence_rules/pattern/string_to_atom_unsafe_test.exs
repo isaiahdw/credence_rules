@@ -3,9 +3,9 @@ defmodule CredenceRules.Pattern.StringToAtomUnsafeTest do
 
   alias CredenceRules.Pattern.StringToAtomUnsafe
 
-  defp analyze(source) do
+  defp analyze(source, opts \\ []) do
     {:ok, ast} = Code.string_to_quoted(source)
-    StringToAtomUnsafe.check(ast, [])
+    StringToAtomUnsafe.check(ast, opts)
   end
 
   describe "check/2 — flagged" do
@@ -64,6 +64,152 @@ defmodule CredenceRules.Pattern.StringToAtomUnsafeTest do
       # same interpolated binary.
       assert [issue] = analyze(~S|String.to_atom("meta_#{key}")|)
       assert issue.message =~ "String.to_existing_atom"
+    end
+  end
+
+  describe "check/2 — test files" do
+    test "does NOT flag a file under test" do
+      assert analyze(~S"String.to_atom(name)", source_path: "test/my_app/pool_test.exs") == []
+      assert analyze(~S"String.to_atom(name)", source_path: "test/support/rpc.ex") == []
+    end
+
+    test "flags the same call under lib" do
+      assert [_] = analyze(~S"String.to_atom(name)", source_path: "lib/my_app/pool.ex")
+    end
+  end
+
+  describe "check/2 — allowlisted values" do
+    test "does NOT flag a variable guarded with `in` on the function head" do
+      source = ~S"""
+      def language(name) when name in ["elixir", "erlang"], do: String.to_atom(name)
+      def format(name) when name in @formats, do: String.to_atom(name)
+      """
+
+      assert analyze(source) == []
+    end
+
+    test "does NOT flag a variable guarded with `in` on a clause" do
+      source = ~S"""
+      def attrs(metadata) do
+        Enum.reduce(metadata, %{}, fn
+          {"output_size", size}, attrs when size in ["full", "wide"] ->
+            Map.put(attrs, :output_size, String.to_atom(size))
+
+          _entry, attrs ->
+            attrs
+        end)
+      end
+      """
+
+      assert analyze(source) == []
+    end
+
+    test "does NOT flag a variable checked by the surrounding if" do
+      source = ~S"""
+      def safe_to_atom(binary, allowed) do
+        if binary in allowed, do: String.to_atom(binary)
+      end
+
+      def level(level, levels) do
+        if level in levels do
+          String.to_atom(level)
+        else
+          abort!()
+        end
+      end
+      """
+
+      assert analyze(source) == []
+    end
+
+    test "flags the else branch of the check, and another variable" do
+      source = ~S"""
+      def level(level, other, levels) do
+        if level in levels do
+          String.to_atom(other)
+        else
+          String.to_atom(level)
+        end
+      end
+      """
+
+      assert [%{meta: %{line: 3}}, %{meta: %{line: 5}}] = analyze(source)
+    end
+
+    test "flags a variable guarded by something other than `in`" do
+      assert [_] = analyze("def language(name) when is_binary(name), do: String.to_atom(name)")
+    end
+
+    test "does NOT flag a variable iterating a literal list" do
+      assert analyze("for mode <- ~w(optional pilot), do: String.to_atom(mode)") == []
+    end
+  end
+
+  describe "check/2 — internal names" do
+    test "does NOT flag literal text around a parameter of a private function" do
+      source = ~S"""
+      defp unset_flag(multi, user, flag) do
+        Multi.update(multi, String.to_atom("old_#{flag}"), toggle(user, flag))
+      end
+      """
+
+      assert analyze(source) == []
+    end
+
+    test "flags the same shape in a public function" do
+      source = ~S"""
+      def unset_flag(multi, user, flag) do
+        Multi.update(multi, String.to_atom("old_#{flag}"), toggle(user, flag))
+      end
+      """
+
+      assert [_] = analyze(source)
+    end
+
+    test "flags an interpolated call and a bare parameter in a private function" do
+      source = ~S"""
+      defp template(issue), do: String.to_atom("show_#{layout(issue)}")
+      defp atomize(value), do: String.to_atom(value)
+      defp wrap(value), do: String.to_atom("#{value}")
+      """
+
+      assert [%{meta: %{line: 1}}, %{meta: %{line: 2}}, %{meta: %{line: 3}}] = analyze(source)
+    end
+  end
+
+  describe "check/2 — node names and cookies" do
+    test "does NOT flag an argument named for a node or a cookie" do
+      source = ~S"""
+      def cookie!(env) do
+        if cookie = System.get_env(env), do: String.to_atom(cookie)
+      end
+
+      def child, do: String.to_atom(MyApp.NodePool.get_name())
+      def flame, do: String.to_atom(System.fetch_env!("RELEASE_COOKIE"))
+      def attached(data), do: String.to_atom(data.node_name)
+      """
+
+      assert analyze(source) == []
+    end
+
+    test "does NOT flag a result matched into a node or cookie variable" do
+      source = ~S"""
+      def connect(data) do
+        node = String.to_atom(data.name)
+        cookie = String.to_atom(data.secret)
+        {node, cookie}
+      end
+      """
+
+      assert analyze(source) == []
+    end
+
+    test "flags a field read from a variable called node" do
+      assert [_] = analyze("def tag(node), do: String.to_atom(node.tag)")
+    end
+
+    test "flags a name with no node or cookie in it" do
+      assert [_] = analyze("def type(payload), do: String.to_atom(payload.anode)")
     end
   end
 end

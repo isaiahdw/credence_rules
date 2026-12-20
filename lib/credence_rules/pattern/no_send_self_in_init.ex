@@ -38,30 +38,15 @@ defmodule CredenceRules.Pattern.NoSendSelfInInit do
 
   use CredenceRules.Rule
 
+  @do_not "Do not swap to `Process.send_after(self(), msg, 0)`, bind `self()` to a variable first, or move the `send` into a helper: the message still queues behind anything already in the mailbox."
+
+  alias CredenceRules.OtpModule
+
   @impl true
   def priority, do: 410
 
   @impl true
-  def check(ast, _opts) do
-    {_ast, issues} =
-      Macro.prewalk(ast, [], fn
-        {kind, _meta, [head, [{:do, body}]]} = node, acc when kind in [:def, :defp] ->
-          if init_head?(head),
-            do: {node, scan_for_send_self(body) ++ acc},
-            else: {node, acc}
-
-        node, acc ->
-          {node, acc}
-      end)
-
-    issues
-    |> Enum.uniq_by(& &1.meta.line)
-    |> Enum.sort_by(& &1.meta.line)
-  end
-
-  defp init_head?({:when, _, [inner, _]}), do: init_head?(inner)
-  defp init_head?({:init, _, [_]}), do: true
-  defp init_head?(_), do: false
+  def check(ast, _opts), do: OtpModule.scan_init_defs(ast, &scan_for_send_self/1)
 
   defp scan_for_send_self(body) do
     {_ast, issues} =

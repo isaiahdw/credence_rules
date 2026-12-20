@@ -120,5 +120,26 @@ defmodule CredenceRules.Pattern.NarratorDocTest do
     test "ignores plain code" do
       assert [] = analyze("defmodule MyApp.X do\nend\n")
     end
+
+    test "ignores a first line that only contains a noun and a verb as substrings" do
+      source = ~S"""
+      defmodule MyAppWeb.Live.ValidateParams do
+        @moduledoc "The LiveView side of `MyAppWeb.Plugs.ValidateParams`."
+      end
+      """
+
+      assert analyze(source) == []
+    end
+
+    test "flags the same module when the doc narrates" do
+      source = ~S"""
+      defmodule MyAppWeb.Live.ValidateParams do
+        @moduledoc "The validation plug simply validates params."
+      end
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.message =~ ~s(opens with "The <plug> <validates> …")
+    end
   end
 end

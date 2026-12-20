@@ -3,9 +3,9 @@ defmodule CredenceRules.Pattern.ApplicationPutEnvInCodeTest do
 
   alias CredenceRules.Pattern.ApplicationPutEnvInCode
 
-  defp analyze(source) do
+  defp analyze(source, opts \\ []) do
     {:ok, ast} = Code.string_to_quoted(source)
-    ApplicationPutEnvInCode.check(ast, [])
+    ApplicationPutEnvInCode.check(ast, opts)
   end
 
   defp analyze_sourceror(source) do
@@ -137,6 +137,50 @@ defmodule CredenceRules.Pattern.ApplicationPutEnvInCodeTest do
       """
 
       assert [_] = analyze_sourceror(source)
+    end
+  end
+
+  describe "check/2 — file path" do
+    @case_template_test ~S"""
+    defmodule MyAppWeb.PageControllerTest do
+      use MyAppWeb.ConnCase
+
+      setup do
+        Application.put_env(:my_app, :adapter, FakeAdapter)
+        :ok
+      end
+    end
+    """
+
+    test "does NOT flag a test module that uses a project case template" do
+      assert analyze(@case_template_test, source_path: "test/my_app_web/page_controller_test.exs") ==
+               []
+    end
+
+    test "does NOT flag a helper under test/support" do
+      source = ~S"""
+      defmodule MyApp.TestHelpers do
+        def put_adapter(mod), do: Application.put_env(:my_app, :adapter, mod)
+      end
+      """
+
+      assert analyze(source, source_path: "test/support/test_helpers.ex") == []
+    end
+
+    test "does NOT flag test/test_helper.exs" do
+      assert analyze(~S"Application.put_env(:my_app, :adapter, Fake)",
+               source_path: "test/test_helper.exs"
+             ) == []
+    end
+
+    test "does NOT flag a script outside test" do
+      assert analyze(~S"Application.put_env(:kernel, :inet_dist_listen_min, 9000)",
+               source_path: "rel/overlays/bin/start.exs"
+             ) == []
+    end
+
+    test "DOES flag the same module body under lib" do
+      assert [_] = analyze(@case_template_test, source_path: "lib/my_app_web/page_controller.ex")
     end
   end
 end

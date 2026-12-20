@@ -122,6 +122,32 @@ defmodule CredenceRules.AstClassify do
   @spec pure_data?(Macro.t()) :: boolean()
   def pure_data?(node), do: not contains_logic?(node)
 
+  @doc """
+  True if the subtree is a lookup table written as function clauses:
+  one definition, or a block of definitions, where every clause has no
+  guard and maps data patterns to a pure data literal.
+
+      def code(:low), do: 1
+      def code(:high), do: 2
+
+  Two such functions over the same keys share a shape because the
+  clustering rules normalise away the values each one maps to — and
+  those values are the whole content of the table.
+  """
+  @spec lookup_table?(Macro.t()) :: boolean()
+  def lookup_table?({:__block__, _meta, [_ | _] = forms}), do: Enum.all?(forms, &table_clause?/1)
+  def lookup_table?(node), do: table_clause?(node)
+
+  defp table_clause?({kind, _meta, [{name, _, args}, body]})
+       when kind in [:def, :defp] and is_atom(name) and name != :when and is_list(body) do
+    case CredenceRules.AstKeyword.get(body, :do) do
+      nil -> false
+      value -> pure_data?(args || []) and pure_data?(value)
+    end
+  end
+
+  defp table_clause?(_form), do: false
+
   defp contains_logic?(node) do
     {_ast, found?} =
       Macro.prewalk(node, false, fn
@@ -214,7 +240,8 @@ defmodule CredenceRules.AstClassify do
   this duplicate cluster non-extractable boilerplate that should be
   dropped rather than reported?
 
-  True when the cluster is a pure data literal (`pure_data?/1`) or a
+  True when the cluster is a pure data literal (`pure_data?/1`), a
+  lookup table written as function clauses (`lookup_table?/1`), or a
   logging idiom (`formatting_only?/2`). Each carve-out is on by default
   and re-enabled independently:
 
@@ -223,7 +250,8 @@ defmodule CredenceRules.AstClassify do
   """
   @spec boilerplate_duplicate?(Macro.t(), keyword()) :: boolean()
   def boilerplate_duplicate?(node, opts \\ []) do
-    (not Keyword.get(opts, :flag_pure_data_duplicates, false) and pure_data?(node)) or
+    (not Keyword.get(opts, :flag_pure_data_duplicates, false) and
+       (pure_data?(node) or lookup_table?(node))) or
       (not Keyword.get(opts, :flag_logging_idioms, false) and formatting_only?(node, opts))
   end
 

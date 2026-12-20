@@ -162,4 +162,53 @@ defmodule CredenceRules.Pattern.FatControllerTest do
       assert [_] = analyze_sourceror(source)
     end
   end
+
+  describe "check/2 — action/2 override" do
+    test "does NOT flag arity-3 actions dispatched by an action/2 override" do
+      source = ~S"""
+      defmodule MyAppWeb.EpisodeController do
+        use MyAppWeb, :controller
+
+        def action(conn, _) do
+          apply(__MODULE__, action_name(conn), [conn, conn.params, conn.assigns.podcast])
+        end
+
+        def index(conn, params, podcast), do: render(conn, :index, podcast: podcast, page: params)
+        def show(conn, %{"slug" => slug}, podcast), do: render(conn, :show, slug: slug, podcast: podcast)
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+
+    test "flags an arity-3 function without the override, once per name" do
+      source = ~S"""
+      defmodule MyAppWeb.PodcastController do
+        use MyAppWeb, :controller
+
+        def show(conn, params), do: show(conn, params, nil)
+        def show(conn, _params, %{slug: "news"}), do: render(conn, :news)
+        def show(conn, _params, podcast), do: render(conn, :show, podcast: podcast)
+      end
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.meta.functions == ["show/3"]
+    end
+
+    test "flags other arities in a controller with the override" do
+      source = ~S"""
+      defmodule MyAppWeb.EpisodeController do
+        use MyAppWeb, :controller
+
+        def action(conn, _), do: apply(__MODULE__, action_name(conn), [conn, conn.params, nil])
+        def index(conn, _params, _podcast), do: render(conn, :index)
+        def downloads, do: MyApp.Repo.all(MyApp.Download)
+      end
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.meta.functions == ["downloads/0"]
+    end
+  end
 end

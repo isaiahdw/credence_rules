@@ -26,6 +26,8 @@ defmodule CredenceRules.CrossFile.DuplicateBlockTest do
       assert issue.rule == :cross_file_duplicate_block
       assert issue.meta.occurrences == 2
       assert Enum.sort(issue.meta.files) == ["a.ex", "b.ex"]
+      assert issue.meta.line == 2
+      assert ["a.ex:2-" <> _, "b.ex:2-" <> _] = issue.meta.locations
     end
 
     test "flags a duplicate across three files" do
@@ -291,6 +293,240 @@ defmodule CredenceRules.CrossFile.DuplicateBlockTest do
       # Should be exactly one finding even though the inner pipeline
       # also duplicates between the two files.
       assert [_] = DuplicateBlock.check(files, [])
+    end
+  end
+
+  describe "multi-clause functions" do
+    # Each clause is below the node threshold; the function as a whole
+    # is above it.
+    defp status_module(name, function, last_clause) do
+      """
+      defmodule #{name} do
+        @moduledoc false
+        def #{function}(:active), do: MyApp.Status.label(:on)
+        def #{function}(:paused), do: MyApp.Status.label(:hold)
+        def #{function}(:closed), do: MyApp.Status.label(:off)
+        #{last_clause}
+
+        def other_#{name}, do: :#{name}
+      end
+      """
+    end
+
+    test "flags a function whose clauses are each below the threshold" do
+      last = "def label(other), do: MyApp.Status.unknown(other)"
+
+      files = [
+        file("a.ex", status_module("A", "label", last)),
+        file("b.ex", status_module("B", "label", last))
+      ]
+
+      assert [issue] = DuplicateBlock.check(files, [])
+      assert issue.meta.occurrences == 2
+      assert issue.meta.size >= 20
+    end
+
+    test "flags the function under another name" do
+      files = [
+        file("a.ex", status_module("A", "label", "def label(other), do: MyApp.Status.unknown(other)")),
+        file("b.ex", status_module("B", "title", "def title(other), do: MyApp.Status.unknown(other)"))
+      ]
+
+      assert [_] = DuplicateBlock.check(files, [])
+    end
+
+    test "ignores functions sharing only one small clause" do
+      a = """
+      defmodule A do
+        def label(:active), do: MyApp.Status.label(:on)
+        def label(other), do: MyApp.Status.unknown(other)
+        def other_a, do: :a
+      end
+      """
+
+      b = """
+      defmodule B do
+        def label(:archived), do: MyApp.Archive.describe(:gone, :forever)
+        def label(other), do: MyApp.Status.unknown(other)
+        def other_b, do: :b
+      end
+      """
+
+      assert [] = DuplicateBlock.check([file("a.ex", a), file("b.ex", b)], [])
+    end
+  end
+
+  describe "runs of adjacent forms" do
+    @run """
+        user = MyApp.Accounts.fetch(id)
+        plan = MyApp.Billing.plan(user)
+        MyApp.Audit.record(user, plan)
+    """
+
+    defp function_with(run, before, later) do
+      fn name ->
+        "defmodule #{name} do\n  def go(id) do\n    #{before}\n#{run}    #{later}\n  end\nend\n"
+      end
+    end
+
+    test "flags a run of statements that are each below the threshold" do
+      files = [
+        file("a.ex", function_with(@run, "start_a(id)", ":a").("A")),
+        file("b.ex", function_with(@run, "start_b(id, 1)", "{:b, id}").("B"))
+      ]
+
+      assert [issue] = DuplicateBlock.check(files, [])
+      assert issue.meta.occurrences == 2
+    end
+
+    test "flags a run in one file matching a whole body in another" do
+      files = [
+        file("a.ex", function_with(@run, "start_a(id)", ":a").("A")),
+        file("b.ex", "defmodule B do\n  def go(id) do\n#{@run}  end\nend\n")
+      ]
+
+      assert [_] = DuplicateBlock.check(files, [])
+    end
+
+    test "ignores statements that match only when not adjacent" do
+      interleaved = """
+          user = MyApp.Accounts.fetch(id)
+          Logger.info("fetched")
+          plan = MyApp.Billing.plan(user)
+          Logger.info("planned")
+          MyApp.Audit.record(user, plan)
+      """
+
+      files = [
+        file("a.ex", function_with(@run, "start_a(id)", ":a").("A")),
+        file("b.ex", function_with(interleaved, "start_b(id, 1)", "{:b, id}").("B"))
+      ]
+
+      assert [] = DuplicateBlock.check(files, [])
+    end
+
+    test "max_window: 1 turns runs off" do
+      files = [
+        file("a.ex", function_with(@run, "start_a(id)", ":a").("A")),
+        file("b.ex", function_with(@run, "start_b(id, 1)", "{:b, id}").("B"))
+      ]
+
+      assert [] = DuplicateBlock.check(files, max_window: 1)
+    end
+
+    test "reports a run longer than the window once" do
+      long_run = """
+          user = MyApp.Accounts.fetch(id)
+          plan = MyApp.Billing.plan(user)
+          MyApp.Audit.record(user, plan)
+          quota = MyApp.Billing.quota(plan, user)
+          MyApp.Mailer.notify(user, quota)
+          MyApp.Metrics.count(:checked, quota)
+      """
+
+      files = [
+        file("a.ex", function_with(long_run, "start_a(id)", ":a").("A")),
+        file("b.ex", function_with(long_run, "start_b(id, 1)", "{:b, id}").("B"))
+      ]
+
+      assert [_] = DuplicateBlock.check(files, [])
+    end
+
+    test "reports a whole duplicated body once, not its runs" do
+      body = "defmodule NAME do\n  def go(id) do\n#{@run}    MyApp.Metrics.count(:done, id)\n  end\nend\n"
+
+      files = [
+        file("a.ex", String.replace(body, "NAME", "A")),
+        file("b.ex", String.replace(body, "NAME", "B"))
+      ]
+
+      assert [issue] = DuplicateBlock.check(files, [])
+      assert issue.meta.occurrences == 2
+    end
+
+    test "ignores a run of mirrored type declarations" do
+      specs = """
+        @spec open(MyApp.Tlv.Tag.t()) :: MyApp.Tlv.Handle.t()
+        @spec close(MyApp.Tlv.Handle.t()) :: MyApp.Tlv.Result.t()
+      """
+
+      files = [
+        file("a.ex", "defmodule A do\n#{specs}  def a, do: :a\nend\n"),
+        file("b.ex", "defmodule B do\n#{specs}  def b(x), do: x\n  def c, do: 3\nend\n")
+      ]
+
+      assert [] = DuplicateBlock.check(files, [])
+      assert [_] = DuplicateBlock.check(files, flag_interface_mirrors: true)
+    end
+  end
+
+  describe "determinism" do
+    test "file order does not change the findings" do
+      last = "def label(other), do: MyApp.Status.unknown(other)"
+
+      files = [
+        file("a.ex", status_module("A", "label", last)),
+        file("b.ex", status_module("B", "label", last)),
+        file("c.ex", function_with(@run, "start_a(id)", ":a").("C")),
+        file("d.ex", function_with(@run, "start_b(id, 1)", "{:b, id}").("D"))
+      ]
+
+      assert DuplicateBlock.check(files, []) == DuplicateBlock.check(Enum.reverse(files), [])
+    end
+  end
+
+  describe "test-only clusters" do
+    @small_block """
+    conn = MyApp.Conn.build(x)
+    assert MyApp.Conn.get(conn, "/a").status == 200
+    assert MyApp.Conn.get(conn, "/b").status == 200
+    """
+
+    defp test_file(path, name, body) do
+      file(path, "defmodule #{name} do\n  def run(x) do\n" <> body <> "  end\nend\n")
+    end
+
+    test "ignores a small block whose every copy is in a *_test.exs file" do
+      files = [
+        test_file("test/a_test.exs", "ATest", @small_block),
+        test_file("test/b_test.exs", "BTest", @small_block)
+      ]
+
+      assert [] = DuplicateBlock.check(files, [])
+      assert [_] = DuplicateBlock.check(files, min_test_nodes: 20)
+    end
+
+    test "flags the same block when one copy is in lib" do
+      files = [
+        test_file("lib/a.ex", "A", @small_block),
+        test_file("test/b_test.exs", "BTest", @small_block)
+      ]
+
+      assert [_] = DuplicateBlock.check(files, [])
+    end
+
+    test "flags the same block when the copies are in test support" do
+      files = [
+        test_file("test/support/conn_case.ex", "ConnCase", @small_block),
+        test_file("test/support/data_case.ex", "DataCase", @small_block)
+      ]
+
+      assert [_] = DuplicateBlock.check(files, [])
+    end
+
+    test "flags a large block copied between test files" do
+      block =
+        Enum.map_join(1..8, "\n", fn i ->
+          "assert MyApp.Conn.get(MyApp.Conn.build(x), \"/p#{i}\").status == #{200 + i}"
+        end) <> "\n"
+
+      files = [
+        test_file("test/a_test.exs", "ATest", block),
+        test_file("test/b_test.exs", "BTest", block)
+      ]
+
+      assert [issue] = DuplicateBlock.check(files, max_window: 8)
+      assert issue.meta.size >= 60
     end
   end
 end

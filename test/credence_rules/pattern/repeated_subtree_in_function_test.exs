@@ -200,4 +200,41 @@ defmodule CredenceRules.Pattern.RepeatedSubtreeInFunctionTest do
       assert [_] = analyze_sourceror(source)
     end
   end
+
+  describe "check/2 — locating the copies" do
+    @two_pipelines ~S"""
+    def normalize(a, b) do
+      x =
+        a
+        |> Enum.filter(& &1.active)
+        |> Enum.map(& &1.name)
+        |> Enum.uniq()
+        |> Enum.sort()
+
+      y =
+        b
+        |> Enum.filter(& &1.active)
+        |> Enum.map(& &1.name)
+        |> Enum.uniq()
+        |> Enum.sort()
+
+      {x, y}
+    end
+    """
+
+    test "lists every copy in meta.locations" do
+      assert [issue] = analyze(@two_pipelines, source_path: "lib/users.ex")
+      assert issue.meta.line == 2
+      assert issue.meta.locations == ["lib/users.ex:2-7", "lib/users.ex:9-14"]
+    end
+
+    test "the message gives the other copy as an offset, not a line number" do
+      assert [issue] = analyze(@two_pipelines, source_path: "lib/users.ex")
+      assert issue.message =~ "the other copies start +7 lines below"
+
+      assert [shifted] = analyze("\n\n\n" <> @two_pipelines, source_path: "lib/users.ex")
+      assert shifted.meta.line == 5
+      assert shifted.message == issue.message
+    end
+  end
 end

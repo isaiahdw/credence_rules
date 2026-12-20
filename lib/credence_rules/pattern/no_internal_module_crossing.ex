@@ -88,7 +88,9 @@ defmodule CredenceRules.Pattern.NoInternalModuleCrossing do
 
   use CredenceRules.Rule
 
-  alias CredenceRules.CrossFile.BeamGraph
+  @do_not "Do not reach the module through `Module.concat/1` or a module name held in a variable or config: the caller still depends on another context's internals."
+
+  alias CredenceRules.CrossFile.GraphSource
 
   @default_marker_pattern ~r/\.Internal(?:\.|$)/
 
@@ -98,7 +100,7 @@ defmodule CredenceRules.Pattern.NoInternalModuleCrossing do
   @impl true
   def check(ast, opts) do
     marker = Keyword.get(opts, :internal_marker_pattern, @default_marker_pattern)
-    source = source_from(opts)
+    source = GraphSource.source(opts)
 
     case defining_module(ast) do
       nil ->
@@ -143,35 +145,8 @@ defmodule CredenceRules.Pattern.NoInternalModuleCrossing do
     source_module == context or String.starts_with?(source_module, context <> ".")
   end
 
-  # Same graph-source plumbing as forbidden_module_dependency —
-  # :ast default, :beam for runtime-truth, :union for both.
-  defp source_from(opts) do
-    case Keyword.get(opts, :graph_source) do
-      nil -> Application.get_env(:credence_rules, :graph_source, :ast)
-      other -> other
-    end
-  end
-
-  defp collect_references(ast, _source_module, :ast), do: collect_alias_references(ast)
-
-  defp collect_references(ast, source_module, source) when source in [:beam, :union] do
-    case BeamGraph.imports_for(source_module) do
-      {:ok, modules} ->
-        beam_refs = Enum.map(modules, &{&1, nil})
-
-        case source do
-          :beam ->
-            beam_refs
-
-          :union ->
-            ast_refs = collect_alias_references(ast)
-            ast_keys = ast_refs |> Enum.map(fn {m, _} -> m end) |> MapSet.new()
-            ast_refs ++ Enum.reject(beam_refs, fn {m, _} -> MapSet.member?(ast_keys, m) end)
-        end
-
-      {:error, _reason} ->
-        collect_alias_references(ast)
-    end
+  defp collect_references(ast, source_module, source) do
+    GraphSource.references(source_module, source, fn -> collect_alias_references(ast) end)
   end
 
   defp collect_alias_references(ast) do

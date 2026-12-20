@@ -1,4 +1,4 @@
-# credence-file:repeated_case_arm_body,repeated_subtree_in_function — this
+# credence-file:repeated_subtree_in_function — this
 #   module is an AST pattern matcher whose check/2 + Macro.prewalk + build_issue
 #   shape is the Rule contract itself, so the structural duplication is inherent
 #   to the form rather than a smell
@@ -35,6 +35,8 @@ defmodule CredenceRules.Pattern.GenServerSelfCallDeadlock do
   """
 
   use CredenceRules.Rule
+
+  @do_not "Do not bind `self()` to a variable, name the module explicitly, or move the call into a helper: the server still calls itself and deadlocks."
 
   @callback_names MapSet.new([
                     :handle_call,

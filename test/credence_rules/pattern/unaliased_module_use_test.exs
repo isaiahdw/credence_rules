@@ -13,16 +13,16 @@ defmodule CredenceRules.Pattern.UnaliasedModuleUseTest do
       source = ~S"""
       defmodule MyApp.Checker do
         def run(source_file) do
-          Credo.Code.prewalk(source_file, fn x, acc -> {x, acc} end, [])
-          Credo.Code.remove_metadata(pattern)
-          Credo.Code.remove_metadata(body)
+          Credo.SourceFile.prewalk(source_file, fn x, acc -> {x, acc} end, [])
+          Credo.SourceFile.remove_metadata(pattern)
+          Credo.SourceFile.remove_metadata(body)
         end
       end
       """
 
       assert [issue] = analyze(source)
       assert issue.rule == :unaliased_module_use
-      assert issue.meta.name == "Credo.Code"
+      assert issue.meta.name == "Credo.SourceFile"
       assert issue.meta.count == 3
     end
 
@@ -30,9 +30,9 @@ defmodule CredenceRules.Pattern.UnaliasedModuleUseTest do
       source = ~S"""
       defmodule MyApp.M do
         def run(x) do
-          Credo.Code.prewalk(x, &id/1, [])
-          Credo.Code.remove_metadata(x)
-          Credo.Code.remove_metadata(x)
+          Credo.SourceFile.prewalk(x, &id/1, [])
+          Credo.SourceFile.remove_metadata(x)
+          Credo.SourceFile.remove_metadata(x)
           MyApp.Inner.Mod.a(x)
           MyApp.Inner.Mod.b(x)
           MyApp.Inner.Mod.c(x)
@@ -41,16 +41,16 @@ defmodule CredenceRules.Pattern.UnaliasedModuleUseTest do
       """
 
       issues = analyze(source)
-      assert length(issues) == 2
-      assert Enum.map(issues, & &1.meta.name) |> Enum.sort() == ["Credo.Code", "MyApp.Inner.Mod"]
+      assert [_, _] = issues
+      assert Enum.map(issues, & &1.meta.name) |> Enum.sort() == ["Credo.SourceFile", "MyApp.Inner.Mod"]
     end
 
     test "respects min_count override" do
       source = ~S"""
       defmodule MyApp.M do
         def run(x) do
-          Credo.Code.a(x)
-          Credo.Code.b(x)
+          Credo.SourceFile.a(x)
+          Credo.SourceFile.b(x)
         end
       end
       """
@@ -64,12 +64,12 @@ defmodule CredenceRules.Pattern.UnaliasedModuleUseTest do
     test "ignores already-aliased modules" do
       source = ~S"""
       defmodule MyApp.Checker do
-        alias Credo.Code
+        alias Credo.SourceFile
 
         def run(source_file) do
-          Credo.Code.prewalk(source_file, &id/1, [])
-          Credo.Code.remove_metadata(pattern)
-          Credo.Code.remove_metadata(body)
+          Credo.SourceFile.prewalk(source_file, &id/1, [])
+          Credo.SourceFile.remove_metadata(pattern)
+          Credo.SourceFile.remove_metadata(body)
         end
       end
       """
@@ -97,8 +97,8 @@ defmodule CredenceRules.Pattern.UnaliasedModuleUseTest do
       source = ~S"""
       defmodule MyApp.M do
         def run(x) do
-          Credo.Code.a(x)
-          Credo.Code.b(x)
+          Credo.SourceFile.a(x)
+          Credo.SourceFile.b(x)
         end
       end
       """
@@ -109,13 +109,102 @@ defmodule CredenceRules.Pattern.UnaliasedModuleUseTest do
     test "ignores uses spread across multiple functions" do
       source = ~S"""
       defmodule MyApp.M do
-        def a(x), do: Credo.Code.a(x)
-        def b(x), do: Credo.Code.b(x)
-        def c(x), do: Credo.Code.c(x)
+        def a(x), do: Credo.SourceFile.a(x)
+        def b(x), do: Credo.SourceFile.b(x)
+        def c(x), do: Credo.SourceFile.c(x)
       end
       """
 
       assert [] = analyze(source)
+    end
+  end
+
+  describe "check/2 — alias __MODULE__" do
+    test "accepts `alias __MODULE__.Sub`" do
+      source = ~S"""
+      defmodule M do
+        alias __MODULE__.Sub
+        alias __MODULE__.{Other, Third}
+
+        def f, do: Sub.a()
+      end
+      """
+
+      {:ok, ast} = Code.string_to_quoted(source)
+      assert [] = CredenceRules.Pattern.UnaliasedModuleUse.check(ast, source: source)
+    end
+
+    test "ignores a module whose last segment is a standard library module" do
+      source = ~S"""
+      defmodule MyApp.Session do
+        def files(path) do
+          MyApp.FileSystem.File.local(path)
+          MyApp.FileSystem.File.resolve(path, "a")
+          MyApp.FileSystem.File.resolve(path, "b")
+          MyApp.FileSystem.Mount.find(path)
+          MyApp.FileSystem.Mount.find(path)
+          MyApp.FileSystem.Mount.find(path)
+        end
+      end
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.meta.name == "MyApp.FileSystem.Mount"
+    end
+
+    test "ignores a module whose last segment another alias already uses" do
+      source = ~S"""
+      defmodule MyAppWeb.PodcastController do
+        alias MyApp.{Episode, Podcast}
+        alias MyApp.Accounts.User, as: Account
+
+        def index(conn) do
+          Policies.Admin.Podcast.index(conn)
+          Policies.Admin.Podcast.show(conn)
+          Policies.Admin.Podcast.edit(conn)
+          Policies.Admin.Account.index(conn)
+          Policies.Admin.Account.show(conn)
+          Policies.Admin.Account.edit(conn)
+          Policies.Admin.Feed.index(conn)
+          Policies.Admin.Feed.show(conn)
+          Policies.Admin.Feed.edit(conn)
+        end
+      end
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.meta.name == "Policies.Admin.Feed"
+    end
+
+    test "ignores a module aliased through the multi-alias form" do
+      source = ~S"""
+      defmodule MyApp.Worker do
+        alias MyApp.{Repo, Jobs.Queue}
+
+        def run do
+          MyApp.Jobs.Queue.pop()
+          MyApp.Jobs.Queue.pop()
+          MyApp.Jobs.Queue.pop()
+        end
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+
+    test "flags a module whose last segment is Config" do
+      source = ~S"""
+      defmodule MyApp.Boot do
+        def run do
+          MyApp.Config.port!()
+          MyApp.Config.secret!()
+          MyApp.Config.log_level!()
+        end
+      end
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.meta.name == "MyApp.Config"
     end
   end
 end

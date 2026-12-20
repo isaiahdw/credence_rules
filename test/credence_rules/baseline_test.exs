@@ -1,5 +1,6 @@
 defmodule CredenceRules.BaselineTest do
-  use ExUnit.Case, async: true
+  # Captures stderr, which is shared with every test running alongside.
+  use ExUnit.Case, async: false
 
   alias CredenceRules.Baseline
 
@@ -26,8 +27,8 @@ defmodule CredenceRules.BaselineTest do
       ]
 
       {baselined, new} = Baseline.diff(current, baseline)
-      assert length(baselined) == 2
-      assert length(new) == 3
+      assert [_, _] = baselined
+      assert [_, _, _] = new
     end
 
     test "diff treats nil-line findings as matching" do
@@ -39,7 +40,7 @@ defmodule CredenceRules.BaselineTest do
       current = [%{path: "lib/a.ex", rule: :stale_reference_comment, line: nil, message: ""}]
 
       {baselined, new} = Baseline.diff(current, baseline)
-      assert length(baselined) == 1
+      assert [_] = baselined
       assert new == []
     end
 
@@ -49,7 +50,7 @@ defmodule CredenceRules.BaselineTest do
 
       {baselined, new} = Baseline.diff(current, baseline)
       assert baselined == []
-      assert length(new) == 1
+      assert [_] = new
     end
   end
 
@@ -71,7 +72,7 @@ defmodule CredenceRules.BaselineTest do
       # MapSet equality on the {path, rule, line} keys means a perfect
       # round-trip — `diff` against the loaded baseline matches everything.
       {baselined, new} = Baseline.diff(findings, loaded)
-      assert length(baselined) == 3
+      assert [_, _, _] = baselined
       assert new == []
     end
 

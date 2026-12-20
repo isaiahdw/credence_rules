@@ -39,18 +39,17 @@ defmodule CredenceRules.Pattern.ApplicationPutEnvInCode do
       # In application code, just read it:
       def adapter, do: Application.get_env(:my_app, :adapter)
 
-  ## Allowlist
+  ## Not flagged
 
-  Modules declared as `use Mix.Task`, `use ExUnit.Case`, or
-  `use ExUnit.CaseTemplate` are exempt:
-
-  - **Mix tasks** exist precisely to perform one-shot operations
-    including config mutation (e.g. `mix interop.commission` setting
-    up adapter config before running the harness).
-  - **ExUnit cases** routinely use `setup do Application.put_env(...) end`
-    paired with `on_exit/1` to override config for a single test —
-    this is the standard idiomatic shape and not the hidden-side-effect
-    smell the rule targets.
+  - **Test files**: a file under a `test` directory (test modules,
+    `test/support`, `test/test_helper.exs`) or named `*_test.exs`.
+    Tests override config in `setup` and restore it in `on_exit/1`.
+  - **Scripts**: any other `.exs` file (`config/*.exs`, release boot
+    scripts). A script runs once, before the code that reads the env.
+  - Modules declared as `use Mix.Task`, `use ExUnit.Case`, or
+    `use ExUnit.CaseTemplate`. Mix tasks exist to perform one-shot
+    operations including config mutation (e.g. `mix interop.commission`
+    setting up adapter config before running the harness).
 
   The rule's correctness concern — *hidden* cross-module config
   mutation in long-lived application code — does not apply when the
@@ -60,13 +59,28 @@ defmodule CredenceRules.Pattern.ApplicationPutEnvInCode do
 
   use CredenceRules.Rule
 
-  alias CredenceRules.AstKeyword
+  @do_not "Do not swap to `:application.set_env/3` or call through an alias of `Application`: global config is still mutated at runtime."
+
+  alias CredenceRules.{AstKeyword, TestPath}
 
   @impl true
   def priority, do: 450
 
   @impl true
-  def check(ast, _opts) do
+  def check(ast, opts) do
+    if TestPath.test_file?(opts) or script?(opts),
+      do: [],
+      else: find_calls(ast)
+  end
+
+  defp script?(opts) do
+    case Keyword.get(opts, :source_path) do
+      path when is_binary(path) -> String.ends_with?(path, ".exs")
+      _ -> false
+    end
+  end
+
+  defp find_calls(ast) do
     {_ast, issues} =
       Macro.prewalk(ast, [], fn
         # `defmodule Foo do use Mix.Task; ... end` — short-circuit the
@@ -90,7 +104,7 @@ defmodule CredenceRules.Pattern.ApplicationPutEnvInCode do
 
         # `Application.put_env/2,3`, `put_all_env/1`, `delete_env/2` —
         # the actual flag. Fires both inside non-Mix-Task `defmodule`s
-        # AND at the top level (script / `.exs` files).
+        # AND at the top level of a file.
         {{:., _, [{:__aliases__, _, [:Application]}, fun]}, meta, args} = node, acc
         when fun in [:put_env, :put_all_env, :delete_env] and is_list(args) ->
           {node, [build_issue(meta, fun, length(args)) | acc]}

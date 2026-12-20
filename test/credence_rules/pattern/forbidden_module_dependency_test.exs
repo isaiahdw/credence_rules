@@ -82,7 +82,7 @@ defmodule CredenceRules.Pattern.ForbiddenModuleDependencyTest do
       ]
 
       issues = analyze(source, forbidden_edges: edges)
-      assert length(issues) >= 2
+      assert [_, _ | _] = issues
       targets = issues |> Enum.map(& &1.meta.target) |> Enum.sort()
       assert "MyApp.Repo" in targets
       assert "MyAppWeb.Endpoint" in targets
@@ -300,9 +300,9 @@ defmodule CredenceRules.Pattern.ForbiddenModuleDependencyTest do
     end
 
     test ":beam scans real compiled modules — drops alias-only references" do
-      # The rule's own module (compiled) actually imports BeamGraph
+      # The rule's own module (compiled) actually imports GraphSource
       # but not, say, Logger (no Logger.* calls in its body). If we
-      # configure an edge that targets BeamGraph, BEAM source flags
+      # configure an edge that targets GraphSource, BEAM source flags
       # it; if we configure an edge targeting a module the rule
       # only aliases without calling, BEAM source does NOT flag.
       #
@@ -315,8 +315,8 @@ defmodule CredenceRules.Pattern.ForbiddenModuleDependencyTest do
                )
 
       assert is_list(modules)
-      # The rule's body calls BeamGraph.imports_for/1 — appears in imports.
-      assert "CredenceRules.CrossFile.BeamGraph" in modules
+      # The rule's body calls GraphSource.references/3 — appears in imports.
+      assert "CredenceRules.CrossFile.GraphSource" in modules
     end
   end
 end

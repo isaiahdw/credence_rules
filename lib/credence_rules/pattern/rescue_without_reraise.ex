@@ -57,6 +57,8 @@ defmodule CredenceRules.Pattern.RescueWithoutReraise do
 
   use CredenceRules.Rule
 
+  @do_not "Do not drop the `Logger` call, rename the binding to `_e`, or return another generic value such as `false`: the caller still cannot see the failure."
+
   alias CredenceRules.AstKeyword
 
   @impl true

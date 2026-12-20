@@ -37,17 +37,25 @@ defmodule CredenceRules.Pattern.NarratorDoc do
 
   ## Detection
 
-  All three on the first line of the docstring:
+  The first line of the docstring reads, case-insensitively, as:
 
-  1. Begins with `This ` or `The ` (case-insensitive).
-  2. Contains one of `module`, `function`, `struct`, `schema`, `plug`,
-     `controller`, `component`, `channel`, `socket`, `worker`, `server`,
-     `supervisor`, `task`, `behaviour`, `macro`, `context`, `view`,
-     `endpoint`, `router`, `live view`.
-  3. Contains one of `provides`, `handles`, `manages`, `implements`,
-     `represents`, `serves as`, `acts as`, `holds`, `stores`, `wraps`,
-     `encapsulates`, `exposes`, `is responsible for`, `is used to`,
-     `is used for`.
+  1. `This` or `The`,
+  2. at most two more words (`The user schema …`),
+  3. one of the nouns `module`, `function`, `struct`, `schema`, `plug`,
+     `controller`, `view`, `component`, `channel`, `socket`, `endpoint`,
+     `router`, `context`, `worker`, `server`, `supervisor`, `task`,
+     `behaviour`, `macro`, `live view`,
+  4. optionally `also`, `just`, `simply` or `basically`,
+  5. one of the verbs `provides`, `handles`, `manages`, `implements`,
+     `represents`, `holds`, `stores`, `wraps`, `encapsulates`,
+     `exposes`, `creates`, `returns`, `builds`, `computes`, `generates`,
+     `parses`, `validates`, `converts`, `formats` (or the bare form:
+     `provide`, …), `is responsible for`, `is used to`, `is used for`,
+     `serves as`, `acts as`.
+
+  The noun and the verb are whole words in that order: "The LiveView
+  side of `MyApp.Plugs.ValidateParams`" names a plug and contains
+  "validate", and is not a narrator doc.
 
   `@doc false` is skipped (it's a deliberate hide, not narration).
 
@@ -57,7 +65,7 @@ defmodule CredenceRules.Pattern.NarratorDoc do
 
   use CredenceRules.Rule
 
-  @prefixes ["this ", "the "]
+  @do_not "Do not swap the verb for a synonym (`offers`, `contains`) or push the sentence below a heading: the doc still restates the name."
 
   @nouns ~w(
     module function struct schema plug controller view component
@@ -106,20 +114,31 @@ defmodule CredenceRules.Pattern.NarratorDoc do
     Enum.reverse(issues)
   end
 
-  defp narrator?(docstring) do
+  defp narrator?(docstring), do: narration(docstring) != nil
+
+  # The `[opener, noun, verb]` of a narrator first line, or nil.
+  defp narration(docstring) do
     first_line =
       docstring
       |> String.trim_leading()
       |> String.split("\n", parts: 2)
       |> hd()
-      |> String.downcase()
 
-    has_prefix?(first_line) and has_noun?(first_line) and has_verb?(first_line)
+    case Regex.run(pattern(), first_line) do
+      [_all, opener, noun, verb] -> [opener, noun, verb]
+      nil -> nil
+    end
   end
 
-  defp has_prefix?(line), do: Enum.any?(@prefixes, &String.starts_with?(line, &1))
-  defp has_noun?(line), do: Enum.any?(@nouns, &String.contains?(line, &1))
-  defp has_verb?(line), do: Enum.any?(@verbs, &String.contains?(line, &1))
+  defp pattern do
+    nouns = Enum.map_join(@nouns, "|", &Regex.escape/1)
+    verbs = @verbs |> Enum.sort_by(&(-String.length(&1))) |> Enum.map_join("|", &Regex.escape/1)
+
+    Regex.compile!(
+      "^(this|the)\\s+(?:[\\w-]+\\s+){0,2}?(#{nouns})\\s+(?:(?:also|just|simply|basically)\\s+)?(#{verbs})\\b",
+      "i"
+    )
+  end
 
   defp build_issue(meta, tag, docstring) do
     snippet =
@@ -132,10 +151,15 @@ defmodule CredenceRules.Pattern.NarratorDoc do
     %Issue{
       rule: :narrator_doc,
       message:
-        ~s(`@#{tag}` opens with "This <noun> <verb> …" — restates the name. Document ) <>
+        ~s(`@#{tag}` opens with "#{opening(docstring)} …" — restates the name. Document ) <>
           "constraints / return contract / WHY instead, or remove the doc. First line: " <>
           "#{snippet}",
       meta: %{line: Keyword.get(meta, :line), tag: tag}
     }
+  end
+
+  defp opening(docstring) do
+    [opener, noun, verb] = narration(docstring)
+    "#{opener} <#{String.downcase(noun)}> <#{String.downcase(verb)}>"
   end
 end

@@ -24,6 +24,19 @@ defmodule CredenceRules.Pattern.ManagerServiceModuleName do
   `MyApp.EventHandler`). The `Handler` suffix there names a real
   contract, not a service object, so the rule skips it.
 
+  **Phoenix helper modules are exempt.** A `*Helpers` module under a
+  `*Web` namespace (`MyAppWeb.ViewHelpers`,
+  `MyAppWeb.Helpers.AdminHelpers`) follows Phoenix's own naming for
+  functions imported into views and templates, and `ErrorHelpers` is
+  the name the Phoenix generator gives its module.
+
+  **Test code is exempt.** `test/support/*_helpers.ex` modules hold
+  functions imported into test cases; the suffix says exactly that.
+
+  **`:logger` handlers are exempt.** A `*Handler` module that defines
+  `log/2` implements the `:logger` handler callback; `Handler` is the
+  OTP term for it.
+
   This rule fires on *new* code, not existing modules. Configure
   `allowed_modules:` with the current names you want grandfathered:
 
@@ -58,7 +71,9 @@ defmodule CredenceRules.Pattern.ManagerServiceModuleName do
 
   use CredenceRules.Rule
 
-  alias CredenceRules.AstKeyword
+  @do_not "Do not swap the suffix for a synonym (`Coordinator`, `Processor`, `Support`) or add a token `@callback`: the module is still named for a role instead of what it owns."
+
+  alias CredenceRules.{AstKeyword, TestPath}
 
   @default_forbidden_suffixes ~w(Manager Service Helper Helpers Util Utils Handler Common Shared)
 
@@ -67,6 +82,10 @@ defmodule CredenceRules.Pattern.ManagerServiceModuleName do
 
   @impl true
   def check(ast, opts) do
+    if TestPath.test_file?(opts), do: [], else: check_modules(ast, opts)
+  end
+
+  defp check_modules(ast, opts) do
     forbidden =
       opts
       |> Keyword.get(:forbidden_suffixes, @default_forbidden_suffixes)
@@ -92,6 +111,8 @@ defmodule CredenceRules.Pattern.ManagerServiceModuleName do
           cond do
             MapSet.member?(allowed, full) -> {node, acc}
             behaviour_module?(do_block) -> {node, acc}
+            phoenix_helpers?(parts) -> {node, acc}
+            matched_suffix == "Handler" and logger_handler?(do_block) -> {node, acc}
             matched_suffix -> {node, [build_issue(meta, full, matched_suffix) | acc]}
             true -> {node, acc}
           end
@@ -126,6 +147,30 @@ defmodule CredenceRules.Pattern.ManagerServiceModuleName do
 
     found?
   end
+
+  # `MyAppWeb.ViewHelpers`, `MyAppWeb.Helpers.AdminHelpers`, and the
+  # generated `ErrorHelpers`.
+  defp phoenix_helpers?(parts) do
+    names = Enum.map(parts, &Atom.to_string/1)
+    last = List.last(names)
+
+    last == "ErrorHelpers" or
+      (String.ends_with?(last, "Helpers") and Enum.any?(names, &String.ends_with?(&1, "Web")))
+  end
+
+  # A module defining `log/2`, the `:logger` handler callback.
+  defp logger_handler?(do_block) when is_list(do_block) do
+    {_ast, found?} =
+      Macro.prewalk(AstKeyword.get(do_block, :do), false, fn
+        {:def, _, [{:log, _, [_event, _config]} | _]} = node, _acc -> {node, true}
+        {:def, _, [{:when, _, [{:log, _, [_event, _config]} | _]} | _]} = node, _acc -> {node, true}
+        node, acc -> {node, acc}
+      end)
+
+    found?
+  end
+
+  defp logger_handler?(_), do: false
 
   defp build_issue(meta, full, suffix) do
     %Issue{

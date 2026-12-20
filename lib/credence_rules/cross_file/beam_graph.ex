@@ -250,7 +250,7 @@ defmodule CredenceRules.CrossFile.BeamGraph do
   defp mix_compile_path do
     {:ok, Mix.Project.compile_path()}
   rescue
-    _ -> :error
+    _ in [Mix.Error, Mix.NoProjectError, ArgumentError, UndefinedFunctionError] -> :error
   catch
     :exit, _ -> :error
   end

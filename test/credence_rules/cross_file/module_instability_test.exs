@@ -12,9 +12,7 @@ defmodule CredenceRules.CrossFile.ModuleInstabilityTest do
   end
 
   defp ops(names) do
-    names
-    |> Enum.map(fn n -> "  def #{String.downcase(n)}_op(x), do: #{n}.go(x)" end)
-    |> Enum.join("\n")
+    Enum.map_join(names, "\n", fn n -> "  def #{String.downcase(n)}_op(x), do: #{n}.go(x)" end)
   end
 
   defp filler(n) do
@@ -176,5 +174,71 @@ defmodule CredenceRules.CrossFile.ModuleInstabilityTest do
       "hub.ex",
       "defmodule Hub do\n  def run do\n    A.go()\n    B.go()\n    C.go()\n    D.go()\n    E.go()\n    F.go()\n  end\nend\n"
     )
+  end
+
+  describe "check/2 — leaves by design" do
+    defp god(path, header) do
+      names = ~w(A B C D E F)
+
+      [
+        file(path, "defmodule God do\n#{header}\n#{ops(names)}\n  def extra do\n#{filler(40)}\n  end\nend\n")
+        | leaves(names)
+      ]
+    end
+
+    test "the same module with no framework role is flagged" do
+      assert [issue] = ModuleInstability.check(god("lib/god.ex", ""), min_loc: 20)
+      assert issue.meta.line == 1
+      assert issue.message =~ "nothing in the project depends on it"
+    end
+
+    for header <- [
+          "use MyAppWeb, :controller",
+          "use MyAppWeb, :live_view",
+          "use MyAppWeb, :live_component",
+          "use MyAppWeb, :html",
+          "use MyAppWeb, :view",
+          "use MyAppWeb, :channel",
+          "use MyAppWeb, :public_view",
+          "use Phoenix.LiveView",
+          "use Phoenix.Component",
+          "use Plug.Builder",
+          "@behaviour Plug",
+          "use ExUnit.CaseTemplate",
+          "use ExMachina.Ecto, repo: MyApp.Repo"
+        ] do
+      test "ignores a module with `#{header}`" do
+        assert [] = ModuleInstability.check(god("lib/god.ex", unquote(header)), min_loc: 20)
+      end
+    end
+
+    test "flags a module that uses a non-web module with an unlisted kind" do
+      assert [_] = ModuleInstability.check(god("lib/god.ex", "use MyApp.Macros, :queries"), min_loc: 20)
+    end
+
+    test "recognises the web-module kind in a Sourceror AST" do
+      names = ~w(A B C D E F)
+
+      source =
+        "defmodule God do\n  use MyAppWeb, :controller\n#{ops(names)}\n  def extra do\n#{filler(40)}\n  end\nend\n"
+
+      files = [{"lib/god.ex", Sourceror.parse_string!(source)} | leaves(names)]
+
+      assert [] = ModuleInstability.check(files, min_loc: 20)
+    end
+
+    test "ignores a module in a test directory" do
+      assert [] = ModuleInstability.check(god("test/support/god.ex", ""), min_loc: 20)
+    end
+
+    test "ignores a module in a *_test.exs file" do
+      assert [] = ModuleInstability.check(god("god_test.exs", ""), min_loc: 20)
+    end
+
+    test "role_aware: false reports an entry point on the raw metric" do
+      files = god("lib/god.ex", "use MyAppWeb, :controller")
+
+      assert [_] = ModuleInstability.check(files, min_loc: 20, role_aware: false)
+    end
   end
 end

@@ -1,7 +1,3 @@
-# credence-file:cross_file_duplicate_block — this module is an AST pattern
-#   matcher whose check/2 + Macro.prewalk + build_issue shape is the Rule
-#   contract itself, so the structural duplication is inherent to the form
-#   rather than a smell
 defmodule CredenceRules.Pattern.RepeatedSubtreeInFunction do
   @moduledoc """
   DRY rule: within a single function body, the same normalised AST
@@ -63,6 +59,12 @@ defmodule CredenceRules.Pattern.RepeatedSubtreeInFunction do
   generate findings for itself, every sentence inside it, and every
   word.
 
+  ## Locating the copies
+
+  The finding is reported at the first copy. The message gives where
+  the other copies start as line offsets from it, and
+  `meta.locations` lists every copy as `path:first-last`.
+
   ## Data tables aren't duplication
 
   Clusters whose every occurrence is a *pure data literal* — a row of a
@@ -89,6 +91,10 @@ defmodule CredenceRules.Pattern.RepeatedSubtreeInFunction do
   """
 
   use CredenceRules.Rule
+
+  @do_not "Do not reshape one copy (reordered statements, pipe versus nested calls, an inserted no-op): the same logic is still repeated in the function."
+
+  @supersedes [:repeated_subtree_in_module]
 
   alias CredenceRules.{AstClassify, AstNormalize}
 
@@ -131,7 +137,7 @@ defmodule CredenceRules.Pattern.RepeatedSubtreeInFunction do
     end)
     |> reject_boilerplate(opts)
     |> drop_subsumed()
-    |> Enum.map(&build_issue/1)
+    |> Enum.map(&build_issue(&1, opts))
   end
 
   # Some clusters hash alike without being extractable logic:
@@ -217,19 +223,49 @@ defmodule CredenceRules.Pattern.RepeatedSubtreeInFunction do
   defp range_contains?(_, nil), do: false
   defp range_contains?({a_lo, a_hi}, {b_lo, b_hi}), do: a_lo <= b_lo and b_hi <= a_hi
 
-  defp build_issue(%{ranges: ranges, count: count, size: size}) do
+  defp build_issue(%{ranges: ranges, count: count, size: size}, opts) do
     first_line = min_lo(ranges)
 
     %Issue{
       rule: :repeated_subtree_in_function,
       message:
         "Duplicated subtree (#{size} nodes, #{count} occurrences in this " <>
-          "function). Extract a private helper — the duplication is structural " <>
+          "function#{offsets_clause(ranges, first_line)}). Extract a private helper — " <>
+          "the duplication is structural " <>
           "(variable names and literal values ignored), so the helper takes the " <>
           "varying pieces as args.",
-      meta: %{line: first_line, occurrences: count, size: size}
+      meta: %{
+        line: first_line,
+        occurrences: count,
+        size: size,
+        locations: locations(ranges, opts)
+      }
     }
   end
+
+  # Where the other copies start, relative to the reported line, so the
+  # message stays the same when the function moves in the file.
+  defp offsets_clause(_ranges, nil), do: ""
+
+  defp offsets_clause(ranges, first_line) do
+    offsets =
+      for {lo, _hi} <- ranges, lo > first_line, uniq: true, do: lo - first_line
+
+    case Enum.sort(offsets) do
+      [] -> "; the copies share this line"
+      sorted -> "; the other copies start " <> Enum.map_join(sorted, ", ", &"+#{&1}") <> " lines below"
+    end
+  end
+
+  # Every occurrence as `path:first-last`.
+  defp locations(ranges, opts) do
+    path = opts |> Keyword.get(:source_path) |> relative_path()
+
+    for {lo, hi} <- Enum.sort(Enum.reject(ranges, &is_nil/1)), do: "#{path}:#{lo}-#{hi}"
+  end
+
+  defp relative_path(nil), do: "nofile"
+  defp relative_path(path), do: Path.relative_to_cwd(path)
 
   # Single-pass minimum of the `lo` field across a list of {lo, hi}
   # ranges (and nils). Replaces a `reject(nil) |> map(lo) |> min` chain

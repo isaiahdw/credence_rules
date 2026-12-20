@@ -33,6 +33,8 @@ defmodule CredenceRules.Pattern.StaticApply do
 
   use CredenceRules.Rule
 
+  @do_not "Do not bind the module to a variable or module attribute first: the call target is still fixed and still hidden from xref."
+
   @impl true
   def priority, do: 320
 

@@ -27,6 +27,26 @@ defmodule CredenceRules.Pattern.MagicTimeoutLiteralTest do
     test "flags GenServer.call literal timeout" do
       assert [_] = analyze(~S"GenServer.call(server, :req, 30_000)")
     end
+
+    test "names the attribute after the call" do
+      assert [issue] = analyze(~S"GenServer.call(server, :req, 30_000)")
+      assert issue.message =~ "`@call_timeout_ms 30000`"
+
+      assert [issue] = analyze(~S"Process.send_after(self(), :tick, 10_000)")
+      assert issue.message =~ "`@tick_delay_ms 10000`"
+
+      assert [issue] = analyze(~S"Process.send_after(self(), {:retry, ref}, 10_000)")
+      assert issue.message =~ "`@retry_delay_ms 10000`"
+
+      assert [issue] = analyze(~S"Process.send_after(self(), message, 10_000)")
+      assert issue.message =~ "`@delay_ms 10000`"
+
+      assert [issue] = analyze(~S":timer.send_interval(60_000, self(), :poll)")
+      assert issue.message =~ "`@poll_interval_ms 60000`"
+
+      assert [issue] = analyze(~S":timer.sleep(5_000)")
+      assert issue.message =~ "`@sleep_ms 5000`"
+    end
   end
 
   describe "check/2 — not flagged" do

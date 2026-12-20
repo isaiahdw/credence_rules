@@ -1,7 +1,3 @@
-# credence-file:repeated_case_arm_body,repeated_subtree_in_function — this
-#   module is an AST pattern matcher whose check/2 + Macro.prewalk + build_issue
-#   shape is the Rule contract itself, so the structural duplication is inherent
-#   to the form rather than a smell
 defmodule CredenceRules.Pattern.NestedOkErrorCasesCouldWith do
   @moduledoc """
   Idiom rule: nested `case` chains over `{:ok, _}` / `{:error,
@@ -53,7 +49,8 @@ defmodule CredenceRules.Pattern.NestedOkErrorCasesCouldWith do
     `{:error, _}` (any order)
   - The `:error` clause body is a passthrough — returns
     `{:error, reason}` where `reason` is bound by the pattern,
-    OR returns the original `:error` tuple verbatim
+    or the same literal the pattern matched
+    (`{:error, :not_found} -> {:error, :not_found}`)
   - The `:ok` clause body STARTS WITH another `case` of the
     same shape (one level of nesting is enough to flag)
 
@@ -65,6 +62,8 @@ defmodule CredenceRules.Pattern.NestedOkErrorCasesCouldWith do
 
   - Error branches with special handling (`{:error, :timeout} ->
     retry()` etc.)
+  - Error branches that return another reason
+    (`{:error, _} -> {:error, :revocation_failed}`), at either level
   - Cases with patterns other than `{:ok, _}` / `{:error, _}`
   - Cases where the `:ok` branch does work BEFORE the nested
     case (those need to keep their structure)
@@ -153,8 +152,8 @@ defmodule CredenceRules.Pattern.NestedOkErrorCasesCouldWith do
 
   defp nested_ok_error_chain?(clauses) do
     case classify_clauses(clauses) do
-      {ok_body, _error_var} -> ok_body_starts_with_nested_case?(ok_body)
-      :no -> false
+      {:ok, ok_body} -> ok_body_starts_with_nested_case?(ok_body)
+      :error -> false
     end
   end
 
@@ -163,17 +162,17 @@ defmodule CredenceRules.Pattern.NestedOkErrorCasesCouldWith do
   defp classify_clauses([_, _] = clauses) do
     case Enum.map(clauses, &parse_clause/1) do
       [{:ok, ok_body}, {:error, error_var, error_body}] ->
-        if passthrough_error?(error_var, error_body), do: {ok_body, error_var}, else: :no
+        if passthrough_error?(error_var, error_body), do: {:ok, ok_body}, else: :error
 
       [{:error, error_var, error_body}, {:ok, ok_body}] ->
-        if passthrough_error?(error_var, error_body), do: {ok_body, error_var}, else: :no
+        if passthrough_error?(error_var, error_body), do: {:ok, ok_body}, else: :error
 
       _ ->
-        :no
+        :error
     end
   end
 
-  defp classify_clauses(_), do: :no
+  defp classify_clauses(_), do: :error
 
   # `{:ok, _} -> body` → {:ok, body}
   # `{:error, reason} -> body` → {:error, reason_var, body}
@@ -184,20 +183,31 @@ defmodule CredenceRules.Pattern.NestedOkErrorCasesCouldWith do
 
   defp parse_clause(_), do: :other
 
-  # error body is `{:error, var}` where var matches the bound name
-  defp passthrough_error?(var, {:error, var}), do: true
-  # Or `{:error, _}` literal (no rebinding, just unchanged tuple)
-  defp passthrough_error?(_, {:error, _}), do: true
-  defp passthrough_error?(_, _), do: false
+  # The body rebuilds the tuple the pattern matched: `{:error, reason}`
+  # for the bound `reason`, or the same literal reason. A pattern with
+  # `_` in it has nothing the body could return unchanged.
+  defp passthrough_error?(pattern, {:error, returned}),
+    do: not discards?(pattern) and strip_meta(pattern) == strip_meta(returned)
+
+  defp passthrough_error?(_pattern, _body), do: false
+
+  defp discards?(pattern) do
+    {_ast, found?} =
+      Macro.prewalk(pattern, false, fn
+        {:_, _, context} = node, _found? when is_atom(context) -> {node, true}
+        node, found? -> {node, found?}
+      end)
+
+    found?
+  end
+
+  defp strip_meta(ast), do: Macro.prewalk(ast, &Macro.update_meta(&1, fn _meta -> [] end))
 
   # Ok branch starts with another case of the same shape.
   # "Starts with" means: the body IS a case, OR is a __block__
   # whose first statement is a case.
   defp ok_body_starts_with_nested_case?({:case, _, [_, [do: clauses]]}) do
-    case classify_clauses(clauses) do
-      {_ok_body, _error_var} -> true
-      :no -> false
-    end
+    match?({:ok, _}, classify_clauses(clauses))
   end
 
   defp ok_body_starts_with_nested_case?({:__block__, _, [first | _]}) do

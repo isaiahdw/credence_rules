@@ -17,10 +17,12 @@ defmodule CredenceRules.Pattern.ProcessDictInGenServerTest do
           Process.put(:hostname, h)
           {:noreply, state}
         end
+
+        def handle_call(:get, _from, state), do: {:reply, Process.get(:hostname), state}
       end
       """
 
-      assert [issue] = analyze(source)
+      assert [issue, _get] = analyze(source)
       assert issue.rule == :process_dict_in_genserver
       assert issue.message =~ "Process.put"
     end
@@ -38,7 +40,7 @@ defmodule CredenceRules.Pattern.ProcessDictInGenServerTest do
       """
 
       issues = analyze(source)
-      assert length(issues) == 2
+      assert [_, _] = issues
     end
   end
 
@@ -51,6 +53,24 @@ defmodule CredenceRules.Pattern.ProcessDictInGenServerTest do
       """
 
       assert analyze(source) == []
+    end
+
+    test "does NOT flag a key the module writes and never reads" do
+      source = ~S"""
+      defmodule IOProxy do
+        use GenServer
+
+        def init(arg) do
+          Process.put(:io_proxy, true)
+          {:ok, arg}
+        end
+
+        def handle_call(:mode, _from, state), do: {:reply, Process.get(:mode), state}
+      end
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.message =~ "Process.get"
     end
 
     test "does NOT flag a `use GenServer` module that never touches the process dict" do

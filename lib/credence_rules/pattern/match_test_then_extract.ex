@@ -1,4 +1,4 @@
-# credence-file:iosp_mixed_function,repeated_subtree_in_function — this module
+# credence-file:repeated_subtree_in_function — this module
 #   is an AST pattern matcher whose check/2 + Macro.prewalk + build_issue shape
 #   is the Rule contract itself, so the structural duplication is inherent to
 #   the form rather than a smell
@@ -79,6 +79,8 @@ defmodule CredenceRules.Pattern.MatchTestThenExtract do
 
   use CredenceRules.Rule
 
+  alias CredenceRules.IfSubject
+
   @severity :medium
   @confidence :high
 
@@ -121,33 +123,16 @@ defmodule CredenceRules.Pattern.MatchTestThenExtract do
     "`Enum.filter(&match?({:ok, _}, &1))` — shape-test for filtering, not extraction. Not flagged."
   ]
 
+  @do_not "Do not re-destructure the value inside the body (`{:ok, v} = result`): the shape is still tested once and matched again."
+
   @impl true
   def priority, do: 487
 
   @impl true
   def check(ast, _opts) do
-    {_ast, issues} =
-      Macro.prewalk(ast, [], fn
-        # if match?(pattern, expr), do: body
-        {:if, meta, [cond, kw]} = node, acc when is_list(kw) ->
-          case extract_match_target(cond) do
-            {:ok, expr} ->
-              body = Keyword.get(kw, :do)
-              else_body = Keyword.get(kw, :else)
-
-              if uses_as_value?(body, expr) or uses_as_value?(else_body, expr),
-                do: {node, [build_issue(meta, expr) | acc]},
-                else: {node, acc}
-
-            :no ->
-              {node, acc}
-          end
-
-        node, acc ->
-          {node, acc}
-      end)
-
-    Enum.reverse(issues)
+    ast
+    |> IfSubject.reread(&extract_match_target/1, &uses_as_value?/2)
+    |> Enum.map(fn {meta, expr} -> build_issue(meta, expr) end)
   end
 
   # match?(pattern, expr) — extract `expr`. Accepts both bare and
@@ -161,8 +146,6 @@ defmodule CredenceRules.Pattern.MatchTestThenExtract do
 
   # Walk body for "uses of expr as a value" — extracting from it,
   # not just testing it again.
-  defp uses_as_value?(nil, _expr), do: false
-
   defp uses_as_value?(body, expr) do
     normalized_expr = normalize(expr)
 
