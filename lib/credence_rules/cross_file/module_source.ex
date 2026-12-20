@@ -16,7 +16,7 @@ defmodule CredenceRules.CrossFile.ModuleSource do
   @schema_macros [:schema, :typed_schema]
   @embedded_schema_macros [:embedded_schema, :typed_embedded_schema]
   @web_kinds [:controller, :live_view, :live_component, :html, :view, :channel]
-  @entry_point_roots [:Phoenix, :Plug, :ExUnit, :ExMachina]
+  @entry_point_roots [:Phoenix, :Plug, :ExUnit, :ExMachina, :Oban, :Broadway, :Quantum]
 
   @doc """
   Map of `module-name => approximate LOC` for every file's defining
@@ -123,7 +123,10 @@ defmodule CredenceRules.CrossFile.ModuleSource do
     `Phoenix.Component`, `Phoenix.Router`, `Phoenix.Endpoint`, …),
   - `use Plug.*` or `@behaviour Plug`,
   - `use ExUnit.Case` / `use ExUnit.CaseTemplate`,
-  - `use ExMachina` / `use ExMachina.*` (a test-data factory).
+  - `use ExMachina` / `use ExMachina.*` (a test-data factory),
+  - `use Oban.Worker` and the other `use Oban.*` forms (a job the
+    queue performs), `use Broadway` (a pipeline whose callbacks the
+    producer drives), `use Quantum` (a cron scheduler).
   """
   @spec framework_entry_point?(Macro.t()) :: boolean()
   def framework_entry_point?(body) do

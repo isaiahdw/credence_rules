@@ -40,7 +40,8 @@ defmodule CredenceRules.CrossFile.ModuleInstability do
   construction: controllers, LiveViews, LiveComponents, views, HTML
   modules and channels (`use MyAppWeb, :controller` and the other
   kinds, or `use Phoenix.*`), plugs (`use Plug.*`, `@behaviour Plug`),
-  ExUnit cases and case templates, and ExMachina factories. See
+  ExUnit cases and case templates, ExMachina factories, and job
+  entry points (`use Oban.Worker`, `use Broadway`, `use Quantum`). See
   `CredenceRules.CrossFile.ModuleSource.framework_entry_point?/1`.
 
   **Test code is exempt** — a module in a file under a `test` directory

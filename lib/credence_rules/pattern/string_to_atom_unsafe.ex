@@ -61,6 +61,23 @@ defmodule CredenceRules.Pattern.StringToAtomUnsafe do
     variable that iterates a literal list, a `~w` sigil, a literal
     range or a module attribute, in a `for` generator or an `Enum`
     function.
+  - **The name of an atom, read back**: the argument is, or is a
+    variable matched from, `Atom.to_string/1`, or iterates a list
+    built from it. The atom exists already.
+
+        names = for {var, _} <- vars, name = Atom.to_string(var), do: name
+        for name <- names, do: Keyword.get(binding, String.to_atom(name))
+
+  - **An environment variable**: the argument is, or is a variable
+    matched from, `System.get_env/1,2` or `System.fetch_env!/1`, also
+    through `String.trim/1`, `String.downcase/1`, `String.upcase/1`,
+    `String.capitalize/1` and `String.split/2,3`. The operator sets it
+    once, for the life of the node.
+
+        if keys = System.get_env("LOG_METADATA") do
+          for key <- String.split(keys, ","), do: String.to_atom(key)
+        end
+
   - **An internal name built around an argument**: the argument is an
     interpolated string with literal text in which every interpolated
     value is a parameter of the enclosing `defp`, or an allowlisted or
@@ -83,6 +100,8 @@ defmodule CredenceRules.Pattern.StringToAtomUnsafe do
   """
 
   use CredenceRules.Rule
+
+  @confidence :medium
 
   @do_not "Do not swap to `List.to_atom/1` or `Module.concat/1`: the atom table still grows with the input."
 
@@ -123,12 +142,10 @@ defmodule CredenceRules.Pattern.StringToAtomUnsafe do
 
   defp conversion(_node), do: nil
 
-  defp bounded?({name, _, var_context}, context) when is_atom(name) and is_atom(var_context),
-    do: MapSet.member?(context.bounded, name)
-
   defp bounded?(arg, context) do
-    AtomSource.literal_text(arg) != "" and
-      AtomSource.interpolates_only?(arg, AtomInterpolation.internal_names(context))
+    AtomSource.bounded_value?(arg, context) or
+      (AtomSource.literal_text(arg) != "" and
+         AtomSource.interpolates_only?(arg, AtomInterpolation.internal_names(context)))
   end
 
   defp distribution_name?(arg, context) do

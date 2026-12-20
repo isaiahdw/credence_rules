@@ -39,6 +39,14 @@ defmodule CredenceRules.CrossFile.DuplicateBlock do
   as its largest window. See
   `CredenceRules.AstFragments.drop_subsumed/1`.
 
+  ## A call written twice is not a block
+
+  A cluster reports when one of its copies spans at least `:min_lines`
+  lines (default 3) or it has at least 30 nodes. Below that the shared
+  code is a single call statement, or a one-line wrapper and its
+  `@spec`: there is no body to move into a shared function. See
+  `CredenceRules.AstFragments.reportable_size?/2`.
+
   ## Test-only clusters need a larger block
 
   Tests repeat their arrange and assert lines on purpose: a test reads
@@ -123,6 +131,7 @@ defmodule CredenceRules.CrossFile.DuplicateBlock do
     |> Enum.reject(&small_test_cluster?(&1, Keyword.get(opts, :min_test_nodes, @default_min_test_nodes)))
     |> reject_language_idioms(skip_idioms?, opts)
     |> AstFragments.drop_subsumed()
+    |> Enum.filter(&AstFragments.reportable_size?(&1, Keyword.take(opts, [:min_lines])))
     |> reject_interface_mirrors(skip_mirrors?)
     |> Enum.map(&build_issue/1)
     |> Enum.sort_by(&{&1.meta.path, &1.meta.cluster_id})

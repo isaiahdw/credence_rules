@@ -64,6 +64,7 @@ defmodule CredenceRules.FindingTest do
       assert Finding.confidence_for(:iosp_mixed_function) == :medium
       assert Finding.confidence_for(:repeated_subtree_in_module) == :medium
       assert Finding.confidence_for(:cross_file_near_duplicate) == :medium
+      assert Finding.confidence_for(:doc_false_on_public_function) == :medium
       assert Finding.confidence_for(:large_defstruct) == :medium
     end
 

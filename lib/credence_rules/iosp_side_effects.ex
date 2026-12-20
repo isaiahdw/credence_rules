@@ -22,6 +22,10 @@ defmodule CredenceRules.IospSideEffects do
   never count. The exemption is per call: the scan carries on past an
   introspection call and still finds any other side effect in the same
   body.
+
+  `impure_defs/4` judges whole defs by name; `calls/3` lists the
+  side-effect calls of one piece of code, for rules that pick the
+  functions themselves.
   """
 
   alias CredenceRules.{AstKeyword, IospExemptions}
@@ -41,7 +45,8 @@ defmodule CredenceRules.IospSideEffects do
   @opaque targets :: %{
             alias_tails: MapSet.t([atom()]),
             stdlib: MapSet.t(atom()),
-            erlang_atoms: MapSet.t(atom())
+            erlang_atoms: MapSet.t(atom()),
+            erlang_exempt: MapSet.t({atom(), atom()})
           }
 
   @typedoc """
@@ -71,9 +76,18 @@ defmodule CredenceRules.IospSideEffects do
     %{
       alias_tails: MapSet.new(tails),
       stdlib: MapSet.new(stdlib, &hd/1),
-      erlang_atoms: MapSet.new(erlang_atoms)
+      erlang_atoms: MapSet.new(erlang_atoms),
+      erlang_exempt: MapSet.new()
     }
   end
+
+  @doc """
+  Returns `targets` with the given Erlang calls, as `{module, function}`
+  pairs (`{:ets, :lookup}`), not counted as side effects.
+  """
+  @spec exempt_erlang(targets(), [{atom(), atom()}]) :: targets()
+  def exempt_erlang(targets, calls),
+    do: %{targets | erlang_exempt: MapSet.union(targets.erlang_exempt, MapSet.new(calls))}
 
   defp stdlib_name?([name]), do: MapSet.member?(@stdlib_names, name)
   defp stdlib_name?(_segments), do: false
@@ -88,7 +102,7 @@ defmodule CredenceRules.IospSideEffects do
   """
   @spec impure_defs(Macro.t(), targets(), select(), exempt()) :: [{atom(), pos_integer() | nil}]
   def impure_defs(ast, targets, select, exempt? \\ fn _segments, _fun -> false end) do
-    targets = %{targets | stdlib: MapSet.difference(targets.stdlib, shadowed_names(ast))}
+    targets = unshadowed(targets, ast)
 
     {_ast, found} =
       Macro.prewalk(ast, [], fn
@@ -108,6 +122,40 @@ defmodule CredenceRules.IospSideEffects do
     Enum.reverse(found)
   end
 
+  @doc """
+  Returns `targets` without the standard library names that an `alias`
+  in `ast` gives to another module (`alias MyApp.FileSystem.File`
+  shadows `File`). Pass the whole file as `ast`.
+  """
+  @spec unshadowed(targets(), Macro.t()) :: targets()
+  def unshadowed(targets, ast),
+    do: %{targets | stdlib: MapSet.difference(targets.stdlib, shadowed_names(ast))}
+
+  @doc """
+  Returns the side-effect calls in `ast` as `"Module.fun"` strings
+  (`"Repo.insert"`, `":ets.insert"`), in source order, each once.
+
+  An aliased call for which `exempt?` returns true is not a side
+  effect.
+
+      iex> targets = CredenceRules.IospSideEffects.targets(["Repo"], [:ets])
+      iex> ast = Code.string_to_quoted!("Repo.insert(x); :ets.insert(t, y); Map.put(m, :a, 1)")
+      iex> CredenceRules.IospSideEffects.calls(ast, targets)
+      ["Repo.insert", ":ets.insert"]
+  """
+  @spec calls(Macro.t(), targets(), exempt()) :: [String.t()]
+  def calls(ast, targets, exempt? \\ fn _segments, _fun -> false end) do
+    {_ast, found} =
+      Macro.prewalk(ast, [], fn node, acc ->
+        case side_effect(node, targets, exempt?) do
+          nil -> {node, acc}
+          label -> {node, [label | acc]}
+        end
+      end)
+
+    found |> Enum.reverse() |> Enum.uniq()
+  end
+
   defp without_guard({:when, _, [inner, _guard]}), do: without_guard(inner)
 
   defp without_guard({name, _meta, params} = head)
@@ -121,27 +169,41 @@ defmodule CredenceRules.IospSideEffects do
   defp side_effect_call?(body, targets, exempt?) do
     {_ast, found?} =
       Macro.prewalk(body, false, fn
-        _node, true ->
-          {[], true}
-
-        # Aliased call: `Repo.insert(...)`, `MyApp.Repo.get(...)`,
-        # `Phoenix.PubSub.broadcast(...)`.
-        {{:., _, [{:__aliases__, _, segments}, fun]}, _, _} = node, _ ->
-          {node, not exempt_alias_call?(segments, fun, exempt?) and alias_matches?(segments, targets)}
-
-        # Erlang module call: `:ets.lookup(...)`. Sourceror wraps the
-        # module atom as `{:__block__, _, [:ets]}`.
-        {{:., _, [erl_atom, fun]}, _, _} = node, _ ->
-          {node,
-           not IospExemptions.introspection_erlang_call?(erl_atom, fun) and
-             erlang_atom?(erl_atom, targets)}
-
-        node, acc ->
-          {node, acc}
+        _node, true -> {[], true}
+        node, false -> {node, side_effect(node, targets, exempt?) != nil}
       end)
 
     found?
   end
+
+  # The `"Module.fun"` label of a side-effect call node, or nil.
+  #
+  # Aliased call: `Repo.insert(...)`, `MyApp.Repo.get(...)`,
+  # `Phoenix.PubSub.broadcast(...)`.
+  defp side_effect({{:., _, [{:__aliases__, _, segments}, fun]}, _, _}, targets, exempt?)
+       when is_atom(fun) do
+    if not exempt_alias_call?(segments, fun, exempt?) and alias_matches?(segments, targets),
+      do: "#{Enum.join(segments, ".")}.#{fun}"
+  end
+
+  # Erlang module call: `:ets.lookup(...)`. Sourceror wraps the module
+  # atom as `{:__block__, _, [:ets]}`.
+  defp side_effect({{:., _, [erl_module, fun]}, _, _}, targets, _exempt?) when is_atom(fun) do
+    with atom when is_atom(atom) and not is_nil(atom) <- erlang_atom(erl_module),
+         true <- MapSet.member?(targets.erlang_atoms, atom),
+         false <- IospExemptions.introspection_erlang_call?(atom, fun),
+         false <- MapSet.member?(targets.erlang_exempt, {atom, fun}) do
+      ":#{atom}.#{fun}"
+    else
+      _ -> nil
+    end
+  end
+
+  defp side_effect(_node, _targets, _exempt?), do: nil
+
+  defp erlang_atom(atom) when is_atom(atom), do: atom
+  defp erlang_atom({:__block__, _, [atom]}) when is_atom(atom), do: atom
+  defp erlang_atom(_target), do: nil
 
   defp exempt_alias_call?(segments, fun, exempt?) do
     IospExemptions.introspection_call?(segments, fun) or exempt?.(segments, fun)
@@ -192,13 +254,6 @@ defmodule CredenceRules.IospSideEffects do
     seg_len >= tail_len and
       Enum.drop(segments, seg_len - tail_len) == tail_segments
   end
-
-  defp erlang_atom?(atom, %{erlang_atoms: set}) when is_atom(atom), do: MapSet.member?(set, atom)
-
-  defp erlang_atom?({:__block__, _, [atom]}, %{erlang_atoms: set}) when is_atom(atom),
-    do: MapSet.member?(set, atom)
-
-  defp erlang_atom?(_, _), do: false
 
   defp alias_tail(name) when is_binary(name) do
     name

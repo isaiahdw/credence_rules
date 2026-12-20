@@ -297,4 +297,22 @@ defmodule CredenceRules.Pattern.TruthyGuardNonBooleanTest do
       assert [] = analyze_sourceror(source)
     end
   end
+
+  describe "check/2 — reads named with a trailing ?" do
+    test "does NOT flag a ?-suffixed variable, field or key" do
+      assert [] = analyze("def render(assigns) when assigns.authenticated? and assigns.authorized?, do: :ok")
+      assert [] = analyze("def progress(entry) when entry.done?, do: :ok")
+      assert [] = analyze("def run(force?) when force?, do: :ok")
+      assert [] = analyze("def run(opts) when opts[:force?], do: :ok")
+      assert [] = analyze("def run(opts) when Map.get(opts, :force?), do: :ok")
+    end
+
+    test "flags the same reads without the ?" do
+      assert [_] = analyze("def render(assigns) when assigns.user and assigns.authorized?, do: :ok")
+      assert [_] = analyze("def progress(entry) when entry.done, do: :ok")
+      assert [_] = analyze("def run(force) when force, do: :ok")
+      assert [_] = analyze("def run(opts) when opts[:force], do: :ok")
+      assert [_] = analyze("def run(opts) when Map.get(opts, :force), do: :ok")
+    end
+  end
 end

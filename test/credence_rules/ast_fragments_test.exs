@@ -100,7 +100,32 @@ defmodule CredenceRules.AstFragmentsTest do
     test "a window never splits the clauses of one function" do
       windows = @module |> ast() |> AstFragments.collect() |> kinds(:window)
 
-      assert windows |> Enum.map(& &1.range) |> Enum.sort() == [{2, 4}, {3, 5}]
+      assert windows |> Enum.map(& &1.range) |> Enum.sort() == [{3, 5}]
+    end
+
+    test "a window does not start or end with a declaration" do
+      tree =
+        ast("""
+        defmodule M do
+          @doc "x"
+          def f(a), do: a
+          @impl true
+          def g(a), do: a
+          @doc "y"
+        end
+        """)
+
+      windows = tree |> AstFragments.collect() |> kinds(:window)
+
+      assert Enum.map(windows, & &1.range) == [{3, 5}]
+    end
+
+    test "a window may start with a typespec" do
+      tree = ast("defmodule M do\n  @spec f(a) :: a\n  def f(a), do: a\n  def g(a), do: a\nend")
+
+      windows = tree |> AstFragments.collect() |> kinds(:window)
+
+      assert windows |> Enum.map(& &1.range) |> Enum.sort() == [{2, 3}, {3, 4}]
     end
 
     test "same name with another arity is another function" do
@@ -224,6 +249,27 @@ defmodule CredenceRules.AstFragmentsTest do
       }
 
       assert [^window, ^subtree] = AstFragments.drop_subsumed([subtree, window])
+    end
+  end
+
+  describe "reportable_size?/2" do
+    defp cluster(size, ranges), do: %{hash: 1, size: size, occurrences: Enum.map(ranges, &%{range: &1})}
+
+    test "true when one copy spans three lines" do
+      assert AstFragments.reportable_size?(cluster(16, [{1, 1}, {7, 9}]))
+    end
+
+    test "false for one- and two-line copies under 30 nodes" do
+      refute AstFragments.reportable_size?(cluster(29, [{1, 2}, {7, 7}, nil]))
+    end
+
+    test "true at 30 nodes whatever the span" do
+      assert AstFragments.reportable_size?(cluster(30, [{1, 1}, {7, 7}]))
+    end
+
+    test ":min_lines and :large_nodes set the floor" do
+      assert AstFragments.reportable_size?(cluster(16, [{1, 2}, {7, 7}]), min_lines: 2)
+      assert AstFragments.reportable_size?(cluster(16, [{1, 1}, {7, 7}]), large_nodes: 16)
     end
   end
 end

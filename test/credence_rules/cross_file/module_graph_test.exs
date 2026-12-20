@@ -288,4 +288,78 @@ defmodule CredenceRules.CrossFile.ModuleGraphTest do
       assert ModuleGraph.fan_out(graph, "MyApp.A") == []
     end
   end
+
+  describe "code_references/1" do
+    test "lists the modules the code uses, with aliases expanded" do
+      {_path, ast} =
+        file("a.ex", ~S"""
+        defmodule MyApp.A do
+          alias MyApp.Store
+          alias MyApp.Mail, as: M
+          alias MyApp.Unused
+
+          def go(%Store{} = store), do: M.Sender.send(store, MyApp.Clock.now())
+        end
+        """)
+
+      assert ModuleGraph.code_references(ast) ==
+               ["MyApp.A", "MyApp.Clock", "MyApp.Mail.Sender", "MyApp.Store"]
+    end
+
+    test "leaves out association arguments inside a schema block only" do
+      {_path, ast} =
+        file("post.ex", ~S"""
+        defmodule Blog.Post do
+          use Ecto.Schema
+
+          schema "posts" do
+            belongs_to :author, Blog.Author
+            field :state, Ecto.Enum, values: Blog.State.values()
+          end
+
+          def has_many(name, module), do: {name, module, Blog.Registry}
+        end
+        """)
+
+      assert ModuleGraph.code_references(ast) ==
+               ["Blog.Post", "Blog.Registry", "Blog.State", "Ecto.Enum", "Ecto.Schema"]
+    end
+  end
+
+  describe "aliases/1 and expand/2" do
+    test "expands a name against the file's alias declarations" do
+      ast =
+        Code.string_to_quoted!("""
+        defmodule Blog.Feed do
+          alias Blog.Post
+          alias Blog.Accounts.User, as: Author
+          alias Blog.{Tag, Comment}
+        end
+        """)
+
+      aliases = ModuleGraph.aliases(ast)
+
+      assert ModuleGraph.expand("Post", aliases) == "Blog.Post"
+      assert ModuleGraph.expand("Post.Draft", aliases) == "Blog.Post.Draft"
+      assert ModuleGraph.expand("Author", aliases) == "Blog.Accounts.User"
+      assert ModuleGraph.expand("Comment", aliases) == "Blog.Comment"
+      assert ModuleGraph.expand("Enum", aliases) == "Enum"
+    end
+  end
+
+  describe "keep_edges/2" do
+    test "drops the rejected edges from both directions" do
+      files = [
+        file("a.ex", "defmodule A do\n  def x, do: {B.y(), C.z()}\nend\n"),
+        file("b.ex", "defmodule B do\n  def y, do: :ok\nend\n"),
+        file("c.ex", "defmodule C do\n  def z, do: :ok\nend\n")
+      ]
+
+      graph = files |> ModuleGraph.build() |> ModuleGraph.keep_edges(fn _source, target -> target != "B" end)
+
+      assert ModuleGraph.fan_out(graph, "A") == ["C"]
+      assert ModuleGraph.fan_in(graph, "B") == []
+      assert ModuleGraph.fan_in(graph, "C") == ["A"]
+    end
+  end
 end

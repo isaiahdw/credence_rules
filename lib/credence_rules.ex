@@ -1,5 +1,3 @@
-# credence-file:hub_module — the catalog's entry point: rule discovery, rule
-#   names and per-rule options are read from here by the task and the helpers
 defmodule CredenceRules do
   @moduledoc """
   Locally-authored Credence `Pattern.Rule` modules that target LLM failure

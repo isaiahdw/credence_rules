@@ -3,9 +3,9 @@ defmodule CredenceRules.Pattern.WildcardImportTest do
 
   alias CredenceRules.Pattern.WildcardImport
 
-  defp analyze(source) do
+  defp analyze(source, opts \\ []) do
     {:ok, ast} = Code.string_to_quoted(source)
-    WildcardImport.check(ast, source: source)
+    WildcardImport.check(ast, [source: source] ++ opts)
   end
 
   defp analyze_sourceror(source) do
@@ -102,7 +102,18 @@ defmodule CredenceRules.Pattern.WildcardImportTest do
       assert [] = analyze("import Swoosh.TestAssertions")
       assert [_] = analyze("import Ecto.Queryable")
       assert [_] = analyze("import MyApp.Plug.Conn")
-      assert [_] = analyze("import Phoenix.Controller")
+      assert [_] = analyze("import Phoenix.Router")
+    end
+
+    test "ignores framework modules documented to be imported whole" do
+      for module <- ~w(Phoenix.Controller Phoenix.HTML Phoenix.LiveView Phoenix.LiveView.Router
+            Phoenix.LiveDashboard.Router Oban.Web.Router Swoosh.Email Telemetry.Metrics Nx.Defn
+            Pgvector.Ecto.Query) do
+        assert [] = analyze("import #{module}"), "expected no finding for #{module}"
+      end
+
+      assert [_] = analyze("import Swoosh.Mailer")
+      assert [_] = analyze("import MyApp.Telemetry.Metrics")
     end
 
     test "ignores modules under ExUnit" do
@@ -131,6 +142,119 @@ defmodule CredenceRules.Pattern.WildcardImportTest do
 
     test "still allows `import Foo, only: [...]` under Sourceror parse" do
       assert [] = analyze_sourceror("import Logger, only: [debug: 1]")
+    end
+  end
+
+  describe "check/2 — function components" do
+    test "ignores a component module imported into a LiveView" do
+      source = ~S"""
+      defmodule MyAppWeb.DashboardLive do
+        use MyAppWeb, :live_view
+
+        import MyAppWeb.AppComponents
+        import MyAppWeb.Components.Buttons
+        import MyAppWeb.Dashboard.Components.KeyModal
+        import MyAppWeb.SearchComponent
+      end
+      """
+
+      assert [] = analyze(source)
+      assert [] = analyze_sourceror(source)
+    end
+
+    test "ignores a component module imported into a Phoenix.Component module" do
+      for use <- ["use Phoenix.Component", "use Phoenix.LiveComponent", "use Phoenix.LiveView, layout: nil"] do
+        source = """
+        defmodule MyAppWeb.Card do
+          #{use}
+          import MyAppWeb.CoreComponents
+        end
+        """
+
+        assert [] = analyze(source), "expected no finding under #{use}"
+      end
+    end
+
+    test "flags a helper module imported into a LiveView" do
+      source = ~S"""
+      defmodule MyAppWeb.DashboardLive do
+        use MyAppWeb, :live_view
+
+        import MyAppWeb.SessionHelpers
+      end
+      """
+
+      assert [%{meta: %{line: 4}}] = analyze(source)
+    end
+
+    test "flags a component module imported into a module that renders no HEEx" do
+      source = ~S"""
+      defmodule MyApp.Reports do
+        use GenServer
+
+        import MyAppWeb.CoreComponents
+      end
+      """
+
+      assert [_] = analyze(source)
+      assert [_] = analyze("import MyAppWeb.CoreComponents")
+    end
+
+    test "judges a nested module by its own use" do
+      source = ~S"""
+      defmodule MyAppWeb.DashboardLive do
+        use MyAppWeb, :live_view
+
+        defmodule Export do
+          import MyAppWeb.CoreComponents
+        end
+      end
+      """
+
+      assert [%{meta: %{line: 5}}] = analyze(source)
+    end
+  end
+
+  describe "check/2 — test files" do
+    @test_path [source_path: "test/my_app/accounts_test.exs"]
+
+    test "ignores test-support modules named by convention" do
+      for module <- ~w(MyApp.TestHelpers MyApp.SessionHelpers MyApp.AccountsFixtures MyApp.Factory) do
+        assert [] = analyze("import #{module}", @test_path), "expected no finding for #{module}"
+      end
+
+      assert [] = analyze("import MyApp.{Factory, TestHelpers}", @test_path)
+      assert [] = analyze("import MyApp.Factory", source_path: "test/support/hub_helpers.ex")
+    end
+
+    test "flags the same imports outside a test file" do
+      assert [_] = analyze("import MyApp.TestHelpers", source_path: "lib/my_app/accounts.ex")
+      assert [_] = analyze("import MyApp.Factory")
+    end
+
+    test "ignores the module under test" do
+      source = ~S"""
+      defmodule MyAppWeb.ViewHelpersTest do
+        use ExUnit.Case, async: true
+        import MyAppWeb.ViewHelpers
+      end
+      """
+
+      assert [] = analyze(source, source_path: "test/my_app_web/view_helpers_test.exs")
+    end
+
+    test "flags another project module imported into a test" do
+      source = ~S"""
+      defmodule MyApp.AccountsTest do
+        use MyApp.DataCase
+        import MyApp.ConcurrencyCase
+        import MyApp.Billing
+        import MyApp.Accounts.Query
+      end
+      """
+
+      assert [%{meta: %{line: 3}}, %{meta: %{line: 4}}, %{meta: %{line: 5}}] =
+               analyze(source, @test_path)
     end
   end
 end

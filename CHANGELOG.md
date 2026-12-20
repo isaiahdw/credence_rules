@@ -81,22 +81,35 @@
   `raise_without_module`, `string_to_atom_unsafe`, `atom_interpolation`,
   `query_in_enum_map`, `repo_all_then_filter`, `boolean_flag_argument`.
 - `non_assertive_map_access` skips call results, `assigns`, ExUnit
-  tags, reads that are tested for presence and `put_in`-style paths,
-  and is rated medium confidence, so it does not fail `--strict`.
+  tags, reads that are tested for presence and `put_in`-style paths, a
+  receiver the function shows to be a keyword list or also reads with
+  `.key`, and a read whose `nil` raises in place (`m[:k].field`). It is
+  rated medium confidence, so it does not fail `--strict`.
 - `wildcard_import` exempts DSL imports (`Ecto.Query`,
-  `Ecto.Changeset`, `Plug.Conn`, `Phoenix.Component`, the ExUnit, Mox
-  and Phoenix test helpers).
+  `Ecto.Changeset`, `Plug.Conn`, `Phoenix.Component`,
+  `Phoenix.Controller`, `Swoosh.Email`, the ExUnit, Mox and Phoenix
+  test helpers), component modules imported into a LiveView or
+  component, and in a test file its helpers, fixtures, factory and the
+  module under test.
 - `cross_file_duplicate_block` requires `:min_test_nodes` (default 60)
-  for a cluster that lies entirely in test files, and does not count
-  attribute, `use` and `alias` lines toward a block's size.
+  for a cluster that lies entirely in test files, does not count
+  attribute, `use` and `alias` lines toward a block's size, and reports
+  a cluster only when a copy spans 3 or more lines (`:min_lines`) or
+  has 30 or more nodes.
 - `hub_module` and `module_instability` skip tests, Ecto schemas, case
   templates and framework entry points (controllers, LiveViews, plugs,
-  router, endpoint). The module graph resolves references made through
-  a partial alias (`alias MyApp.Xml` then `Xml.Sitemap`).
+  router, endpoint, Oban workers). `hub_module` also skips leaf
+  modules, data-structure modules and configuration modules. The module
+  graph resolves references made through a partial alias
+  (`alias MyApp.Xml` then `Xml.Sitemap`).
 - A large dependency cycle reports its size and its three shortest
-  loops; cycle findings are anchored at the `defmodule` line.
+  loops; cycle findings are anchored at the `defmodule` line. An unused
+  `alias` and an Ecto association between two schemas are not
+  dependency edges.
 - `schema_with_business_logic` recognises a schema by its `schema`
-  block and flags only functions that call into the application.
+  block and flags only functions with a side effect (`Repo`, a mailer,
+  an HTTP client, a process, a call whose result is discarded). The
+  message names the call.
 - `repeated_subtree_in_module` reports a duplicate only when a copy
   spans 3 or more lines (`:min_lines`) or has 30 or more nodes.
 - `genserver_receive_block` flags `receive` only inside GenServer
@@ -104,9 +117,29 @@
 - `rescue_catch_all` covers a function-level `rescue`;
   `query_in_enum_map` covers `for`; `repo_all_then_filter` and
   `try_rescue_with_safe_alternative` cover piped calls.
+- `rescue_catch_all` skips test files. `query_in_enum_map` skips
+  migrations, literal lists, a per-element `Repo.transaction` and bulk
+  writes per chunk. `repo_all_then_filter` names `having` for an
+  aggregate.
+- `truthy_guard_non_boolean` skips names ending in `?`.
+  `iosp_predicate_side_effects` skips clock reads and ETS lookups.
+- `application_put_env_in_code` skips a `use Application` module,
+  functions that start the application, `main/1` and `persistent: true`
+  calls.
+- `obvious_comment` flags a comment that spells out the name of the
+  function called on the next line, and skips headings and comments
+  that give a reason.
+- `repeated_subtree_in_function` and `repeated_subtree_in_module` drop
+  one function called with different arguments.
 - `def_is_prefix` reports once per name and arity.
-- `hd_or_tl_call` and `raise_without_module` are rated medium
-  confidence; `unsafe_assertive_match_on_fallible_result` low severity.
+- `doc_false_on_public_function` sees the whole project: it reports a
+  hidden public function only when no other scanned file refers to it.
+- A line directive (`# credence:<rule>`) suppresses a cross-file
+  finding on its line.
+- `hd_or_tl_call`, `raise_without_module`, `string_to_atom_unsafe` and
+  `application_put_env_in_code` are rated medium confidence, so they do
+  not fail `--strict`; `unsafe_assertive_match_on_fallible_result` is
+  low severity.
 - Where two rules of the catalog report one defect on a line, the more
   specific one is reported (`stub_function` over `raise_without_module`,
   `dual_key_access` over `non_assertive_map_access`).

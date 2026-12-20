@@ -228,7 +228,7 @@ defmodule CredenceRules.CrossFile.DuplicateBlockTest do
         file("lib/my_app/thread.ex", @facade_file)
       ]
 
-      assert [_] = DuplicateBlock.check(files, flag_interface_mirrors: true)
+      assert [_] = DuplicateBlock.check(files, flag_interface_mirrors: true, min_lines: 2)
     end
 
     test "ignores a duplicated @spec referencing project types" do
@@ -527,6 +527,71 @@ defmodule CredenceRules.CrossFile.DuplicateBlockTest do
 
       assert [issue] = DuplicateBlock.check(files, max_window: 8)
       assert issue.meta.size >= 60
+    end
+  end
+
+  describe "size floor" do
+    defp caller(path, name, before, statement) do
+      file(path, "defmodule #{name} do\n  def run(a, b) do\n    #{before}\n    #{statement}\n  end\nend\n")
+    end
+
+    @call "MyApp.Jobs.enqueue(MyApp.Worker, %{id: a.id, kind: :sync}, queue: :default, at: b)"
+
+    defp callers do
+      [caller("lib/a.ex", "A", "prepare(a)", @call), caller("lib/b.ex", "B", "b = a.at || now()", @call)]
+    end
+
+    test "ignores a single call statement shared by two files" do
+      assert [] = DuplicateBlock.check(callers(), [])
+    end
+
+    test "min_lines: 1 reports it" do
+      assert [issue] = DuplicateBlock.check(callers(), min_lines: 1)
+      assert issue.meta.size < 30
+    end
+
+    test "ignores a one-line wrapper followed by a doc attribute" do
+      wrapper = fn name, topic, rest ->
+        """
+        defmodule #{name} do
+          def subscribe(id) do
+            MyApp.PubSub.subscribe(MyApp.PubSub, "#{topic}:" <> to_string(id), link: true)
+          end
+
+          @doc "Unsubscribes."
+          #{rest}
+        end
+        """
+      end
+
+      files = [
+        file("lib/a.ex", wrapper.("A", "apps", "def unsubscribe(id), do: MyApp.PubSub.drop(id)")),
+        file("lib/b.ex", wrapper.("B", "users", "def stop(a, b), do: {a, b}"))
+      ]
+
+      assert [] = DuplicateBlock.check(files, [])
+      assert [_] = DuplicateBlock.check(files, min_lines: 2)
+    end
+
+    test "flags a three-line block under 30 nodes" do
+      block = """
+      defmodule NAME do
+        def run(conn, id) do
+          BEFORE
+          record = MyApp.Store.fetch!(id)
+          conn = assign(conn, :record, record)
+          MyApp.Web.render(conn, :show)
+        end
+      end
+      """
+
+      files = [
+        file("lib/a.ex", block |> String.replace("NAME", "A") |> String.replace("BEFORE", "check(id)")),
+        file("lib/b.ex", block |> String.replace("NAME", "B") |> String.replace("BEFORE", "id = id + 1"))
+      ]
+
+      assert [issue] = DuplicateBlock.check(files, [])
+      assert issue.meta.size < 30
     end
   end
 end

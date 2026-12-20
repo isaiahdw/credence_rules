@@ -90,14 +90,14 @@ defmodule CredenceRules.SuppressionHygiene do
   """
   @spec cross_file(%{optional(String.t()) => String.t()}, [map()], catalog()) :: [map()]
   def cross_file(sources, findings, catalog) do
-    reported = MapSet.new(findings, &{to_string(&1.rule), Map.get(&1, :path)})
+    reported = Enum.group_by(findings, &{to_string(&1.rule), Map.get(&1, :path)})
 
     for {path, source} <- Enum.sort(sources),
         directive <- Suppression.directives(source),
         is_list(directive.rules),
         name <- directive.rules,
         MapSet.member?(catalog.cross_file, name),
-        directive.scope == :line or not MapSet.member?(reported, {name, path}) do
+        not Enum.any?(Map.get(reported, {name, path}, []), &applies?(directive, &1)) do
       :unused |> finding(directive, name) |> Map.put(:path, path)
     end
   end
@@ -160,7 +160,7 @@ defmodule CredenceRules.SuppressionHygiene do
 
   defp message(:unused, directive, _name, :line) do
     "`#{directive}` suppresses nothing: the rule reports no finding on this line or the " <>
-      "next. Remove the directive. A cross-file finding is suppressed with `# credence-file:`."
+      "next. Remove the directive. A finding without a line is suppressed with `# credence-file:`."
   end
 
   defp message(:unused, directive, _name, :file) do

@@ -206,4 +206,126 @@ defmodule CredenceRules.CrossFile.CircularDependencyTest do
       assert issue.meta.cycle == ["C", "D"]
     end
   end
+
+  describe "check/2 — mentions that are not code dependencies" do
+    defp schema(path, module, association, extra \\ "") do
+      file(path, """
+      defmodule #{module} do
+        use Ecto.Schema
+
+        schema "rows" do
+          field :name, :string
+          #{association}
+        end
+        #{extra}
+      end
+      """)
+    end
+
+    test "ignores two schemas that associate both ways" do
+      files = [
+        schema("post.ex", "Blog.Post", "has_many :comments, Blog.Comment"),
+        schema("comment.ex", "Blog.Comment", "belongs_to :post, Blog.Post")
+      ]
+
+      assert [] = CircularDependency.check(files, [])
+    end
+
+    test "ignores associations written through an alias" do
+      files = [
+        schema("post.ex", "Blog.Post", "has_many :comments, Comment", "alias Blog.Comment"),
+        schema(
+          "comment.ex",
+          "Blog.Comment",
+          "many_to_many :posts, Post, join_through: Blog.Link",
+          "alias Blog.Post"
+        ),
+        file("link.ex", "defmodule Blog.Link do\n  def post, do: Blog.Post\nend\n")
+      ]
+
+      assert [] = CircularDependency.check(files, [])
+    end
+
+    test "flags two schemas whose functions call each other" do
+      files = [
+        schema(
+          "post.ex",
+          "Blog.Post",
+          "has_many :comments, Blog.Comment",
+          "def latest(post), do: Blog.Comment.newest(post)"
+        ),
+        schema(
+          "comment.ex",
+          "Blog.Comment",
+          "belongs_to :post, Blog.Post",
+          "def visible?(comment), do: Blog.Post.published?(comment.post)"
+        )
+      ]
+
+      assert [issue] = CircularDependency.check(files, [])
+      assert issue.meta.cycle == ["Blog.Comment", "Blog.Post"]
+    end
+
+    test "flags a schema pair where one side is an association and a call" do
+      files = [
+        schema(
+          "post.ex",
+          "Blog.Post",
+          "has_many :comments, Comment",
+          "alias Blog.Comment\n  def latest(post), do: Comment.newest(post)"
+        ),
+        schema(
+          "comment.ex",
+          "Blog.Comment",
+          "belongs_to :post, Blog.Post",
+          "def empty, do: %Blog.Post{}"
+        )
+      ]
+
+      assert [_] = CircularDependency.check(files, [])
+    end
+
+    test "ignores a cycle closed by an alias the file never uses" do
+      files = [
+        file("home.ex", "defmodule Web.HomeView do\n  def options, do: Web.FeedView.options()\nend\n"),
+        file("feed.ex", "defmodule Web.FeedView do\n  alias Web.{HomeView}\n  def options, do: []\nend\n")
+      ]
+
+      assert [] = CircularDependency.check(files, [])
+    end
+
+    test "flags a cycle closed through an alias the file uses" do
+      files = [
+        file("home.ex", "defmodule Web.HomeView do\n  def options, do: Web.FeedView.options()\nend\n"),
+        file(
+          "feed.ex",
+          "defmodule Web.FeedView do\n  alias Web.HomeView, as: Home\n  def options, do: Home.defaults()\nend\n"
+        )
+      ]
+
+      assert [_] = CircularDependency.check(files, [])
+    end
+
+    test "flags a cycle closed by an import" do
+      files = [
+        file("a.ex", "defmodule A do\n  import B\n  def x, do: y()\nend\n"),
+        file("b.ex", "defmodule B do\n  def y, do: A.x()\nend\n")
+      ]
+
+      assert [_] = CircularDependency.check(files, [])
+    end
+
+    test "recognises associations in a Sourceror AST" do
+      sources = [
+        {"post.ex",
+         "defmodule Blog.Post do\n  use Ecto.Schema\n  schema \"posts\" do\n    has_many :comments, Blog.Comment\n  end\nend\n"},
+        {"comment.ex",
+         "defmodule Blog.Comment do\n  use Ecto.Schema\n  schema \"comments\" do\n    belongs_to :post, Blog.Post\n  end\nend\n"}
+      ]
+
+      files = for {path, source} <- sources, do: {path, Sourceror.parse_string!(source)}
+
+      assert [] = CircularDependency.check(files, [])
+    end
+  end
 end

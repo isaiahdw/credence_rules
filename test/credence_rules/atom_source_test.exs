@@ -73,6 +73,42 @@ defmodule CredenceRules.AtomSourceTest do
 
       assert bounded(source) == [[], [:color]]
     end
+
+    test "a match from an atom name or an environment variable" do
+      assert bounded("def f(atom) do\n  name = Atom.to_string(atom)\n  mint(name)\nend") == [[:name]]
+
+      assert bounded(
+               "def f(key) do\n  raw = System.get_env(key)\n  level = String.downcase(raw)\n  mint(level)\nend"
+             ) == [[:level, :raw]]
+
+      assert bounded(
+               "def f(key) do\n  level = key |> System.fetch_env!() |> String.trim()\n  mint(level)\nend"
+             ) == [[:level]]
+
+      assert bounded(
+               "def f(key) do\n  if level = System.get_env(key), do: mint(level), else: mint(level)\nend"
+             ) == [[:level], []]
+
+      assert bounded("def f(key) do\n  level = Map.get(key, :level)\n  mint(level)\nend") == [[]]
+    end
+
+    test "iterating a list of bounded values" do
+      assert bounded(
+               "def f(key) do\n  for part <- String.split(System.get_env(key), \",\"), do: mint(part)\nend"
+             ) == [[:part]]
+
+      source = ~S"""
+      def f(atoms, strings) do
+        names = for atom <- atoms, name = Atom.to_string(atom), do: name
+        other = for string <- strings, do: string
+        for name <- names, do: mint(name)
+        for name <- other, do: mint(name)
+        Enum.map(names, fn name -> mint(name) end)
+      end
+      """
+
+      assert bounded(source) == [[:name], [], [:name]]
+    end
   end
 
   describe "sites/2 — position" do

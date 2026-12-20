@@ -54,6 +54,15 @@ defmodule CredenceRules.Pattern.RescueCatchAll do
   `reraise error, __STACKTRACE__` counts as using it, so re-raising
   arms stay clear too.
 
+  ## Test code is not flagged
+
+  A file under a `test` directory, a `*_test.exs` file, and a module
+  that uses `ExUnit.Case` or `ExUnit.CaseTemplate` are skipped. No
+  supervisor watches test code, and its catch-alls are the point of the
+  helper: a retry until an assertion passes, a log handler that must
+  not raise into the code under test, a property that asserts input
+  tolerance.
+
   ## Bad
 
       try do
@@ -85,13 +94,18 @@ defmodule CredenceRules.Pattern.RescueCatchAll do
 
   @do_not "Do not mention the binding in a no-op (`_ = e`) or switch to `catch _, _`: every exception is still swallowed."
 
-  alias CredenceRules.AstKeyword
+  alias CredenceRules.{AstKeyword, TestPath}
 
   @impl true
   def priority, do: 360
 
   @impl true
-  def check(ast, _opts) do
+  def check(ast, opts) do
+    if TestPath.test_file?(opts), do: [], else: ast |> discarding_arms() |> Enum.reverse()
+  end
+
+  # The issues of every discarding catch-all arm, last first.
+  defp discarding_arms(ast) do
     {_ast, issues} =
       Macro.prewalk(ast, [], fn
         # Skip ExUnit case modules — property tests and "verify no
@@ -124,7 +138,7 @@ defmodule CredenceRules.Pattern.RescueCatchAll do
           {node, acc}
       end)
 
-    Enum.reverse(issues)
+    issues
   end
 
   defp exunit_case?(body) do

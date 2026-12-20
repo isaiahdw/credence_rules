@@ -328,4 +328,29 @@ defmodule CredenceRules.Pattern.IospMixedFunctionTest do
       assert [_] = analyze(source)
     end
   end
+
+  describe "check/2 — test code" do
+    test "does NOT flag a helper in a test file, and flags the same body in lib" do
+      source = ~S"""
+      defmodule MyApp.DeployTest do
+        defp deploy(args) do
+          Foo.parse(args)
+          Bar.validate(args)
+          Baz.persist(args)
+
+          case Foo.config() do
+            {:ok, cfg} -> if cfg.enabled?, do: Bar.go(cfg), else: :skip
+            :error -> :error
+          end
+
+          if some_flag(), do: Foo.cleanup(), else: :ok
+        end
+      end
+      """
+
+      assert [] = analyze(source, source_path: "test/my_app/deploy_test.exs")
+      assert [] = analyze(source, source_path: "test/support/deploy_helpers.ex")
+      assert [_] = analyze(source, source_path: "lib/my_app/deploy.ex")
+    end
+  end
 end

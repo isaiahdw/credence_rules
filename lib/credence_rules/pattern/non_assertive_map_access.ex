@@ -47,8 +47,22 @@ defmodule CredenceRules.Pattern.NonAssertiveMapAccess do
     `_meta`, as a variable or as a field read (`node.meta[:line]`,
     `state.opts[:timeout]`). `kw[:atom]` is the idiomatic keyword read.
   - **Receivers whose keys are optional by design** — `assigns` (also
-    `conn.assigns[:current_user]`, `socket.assigns[:page]`) and the
+    `conn.assigns[:current_user]`, `socket.assigns[:page]`), `private`
+    (`conn.private[:plug_session]`, `email.private[:type]`) and the
     ExUnit `tags`.
+  - **Receivers the function shows to be a keyword list** — a variable
+    that the same function passes to a `Keyword` function
+    (`Keyword.keys(web)`), or matches from a call that returns one: an
+    Erlang function (`info = :erlang.fun_info(fun)` — Erlang returns
+    property lists), `Application.get_env/2,3` and its siblings, a
+    `Keyword` function that builds a list, or the bindings of
+    `Code.eval_file/1` and its siblings
+    (`{_, bindings} = Code.eval_file(path)`).
+  - **Receivers the function also reads assertively** — a variable that
+    the same function reads with a dot (`info.reevaluate`) or matches
+    against a map pattern with keys (`%{source: source} = info`). The
+    required keys are read assertively, so the bracket marks the
+    optional one.
   - **Call results** — `fetch_env()[:port]`, `Mod.__opts__()[:queue]`.
     A function that returns something read by bracket returns a
     keyword list far more often than a map.
@@ -66,6 +80,18 @@ defmodule CredenceRules.Pattern.NonAssertiveMapAccess do
   - **The path argument of `put_in/2`, `update_in/2`,
     `get_and_update_in/2`, `pop_in/1` and `get_in/1`** — the brackets
     there are path syntax, not a read.
+  - **A read whose `nil` raises where it is read** — the value is
+    dereferenced or called at once (`form[:name].value`,
+    `queries[:recent].(limit)`), is an operand of `+`, `-`, `*`, `/` or
+    `<>`, or is the first argument of `div/2`, `rem/2` or of a
+    `String`, `Integer` or `Float` function
+    (`Integer.to_string(data[:limit])`). A missing key is not silent
+    there.
+  - **`mix.exs`** — project, dependency and release configuration are
+    keyword lists.
+
+  "The same function" is one `def` / `defp` / `defmacro` clause, or one
+  `test` / `setup` block.
   """
 
   use CredenceRules.Rule
@@ -78,7 +104,7 @@ defmodule CredenceRules.Pattern.NonAssertiveMapAccess do
 
   @keyword_list_var_suffixes ~w(_opts _options _config _params _attrs _args _meta)
 
-  @optional_key_names ~w(assigns tags)
+  @optional_key_names ~w(assigns private tags)
 
   @boolean_operators [:||, :&&, :or, :and]
 
@@ -88,60 +114,205 @@ defmodule CredenceRules.Pattern.NonAssertiveMapAccess do
 
   @path_macros [put_in: 2, update_in: 2, get_and_update_in: 2, pop_in: 1, get_in: 1]
 
+  @definitions [:def, :defp, :defmacro, :defmacrop]
+
+  @test_blocks [:test, :setup, :setup_all, :property]
+
+  # `nil` as an operand or first argument of these raises.
+  @raising_operators [:+, :-, :*, :/, :<>]
+
+  @raising_functions [:div, :rem]
+
+  @raising_modules [:String, :Integer, :Float]
+
+  @keyword_application_functions [:get_env, :fetch_env!, :get_all_env, :compile_env, :compile_env!]
+
+  @keyword_building_functions [
+    :new,
+    :merge,
+    :put,
+    :put_new,
+    :delete,
+    :drop,
+    :take,
+    :update,
+    :filter,
+    :reject,
+    :validate!
+  ]
+
+  @eval_functions [:eval_file, :eval_string, :eval_quoted]
+
   @impl true
   def priority, do: 310
 
   @impl true
-  def check(ast, _opts) do
+  def check(ast, opts) do
+    if mix_exs?(opts), do: [], else: ast |> scan() |> Enum.sort_by(& &1.meta.line)
+  end
+
+  defp mix_exs?(opts) do
+    case Keyword.get(opts, :source_path) do
+      path when is_binary(path) -> Path.basename(path) == "mix.exs"
+      _ -> false
+    end
+  end
+
+  # Scans one scope — a function clause, a test block, or the code
+  # around them — with what that scope shows about its variables.
+  # Nested scopes are scanned on their own.
+  defp scan(ast) do
+    body = scope_body(ast)
+    known = known_receivers(body)
+
     {_ast, issues} =
-      Macro.prewalk(ast, [], fn
-        # `& &1[:key]`: the capture is the read itself, used as a
-        # projection or a truthiness filter.
-        {:&, _, [{{:., _, [Access, :get]}, _, [{:&, _, [index]}, _key]}]}, acc when is_integer(index) ->
-          {[], acc}
-
-        # `assert actual == expected`: the expected side is still read.
-        {name, _meta, [{op, _, [_actual, expected]} | _]}, acc
-        when name in @assertions and op in @equality_operators ->
-          {[expected], acc}
-
-        {name, _meta, args}, acc when name in @assertions and is_list(args) ->
-          {[], acc}
-
-        {op, meta, [lhs, rhs]}, acc when op in [:||, :&&] ->
-          {{op, meta, [strip_tested(lhs), rhs]}, acc}
-
-        {kind, meta, [condition | rest]}, acc when kind in [:if, :unless, :case] and rest != [] ->
-          {{kind, meta, [strip_tested(condition) | rest]}, acc}
-
-        {:cond, meta, [[do: clauses]]}, acc when is_list(clauses) ->
-          {{:cond, meta, [[do: Enum.map(clauses, &strip_cond_clause/1)]]}, acc}
-
-        {name, meta, [_path | rest] = args} = node, acc when is_atom(name) ->
-          if {name, length(args)} in @path_macros,
-            do: {{name, meta, rest}, acc},
-            else: {node, acc}
-
-        # `m[:atom]` parses as `{{:., meta, [Access, :get]}, meta, [m_ast, key]}`
-        # with `from_brackets: true` in the inner meta. The `Access` reference
-        # is a bare atom, NOT a `{:__aliases__, _, [:Access]}` node — that
-        # distinguishes it from an explicit `Access.get(...)` call.
-        {{:., inner_meta, [Access, :get]}, outer_meta, [container, key]} = node, acc ->
-          flag? =
-            (from_brackets?(inner_meta) or from_brackets?(outer_meta)) and
-              is_atom(key) and key not in [nil, true, false] and
-              not exempt_receiver?(container)
-
-          if flag?,
-            do: {node, [build_issue(outer_meta, container, key) | acc]},
-            else: {node, acc}
-
-        node, acc ->
-          {node, acc}
+      Macro.prewalk(body, [], fn node, acc ->
+        if scope?(node),
+          do: {[], Enum.reverse(scan(node), acc)},
+          else: visit(node, known, acc)
       end)
 
     Enum.reverse(issues)
   end
+
+  defp scope?({kind, _, [_head, blocks]}) when kind in @definitions and is_list(blocks), do: true
+  defp scope?({name, _, [_ | _]}) when name in @test_blocks, do: true
+  defp scope?(_node), do: false
+
+  defp scope_body({_name, _, args} = node), do: if(scope?(node), do: args, else: node)
+  defp scope_body(node), do: node
+
+  # `& &1[:key]`: the capture is the read itself, used as a
+  # projection or a truthiness filter.
+  defp visit({:&, _, [{{:., _, [Access, :get]}, _, [{:&, _, [index]}, _key]}]}, _known, acc)
+       when is_integer(index),
+       do: {[], acc}
+
+  # `assert actual == expected`: the expected side is still read.
+  defp visit({name, _meta, [{op, _, [_actual, expected]} | _]}, _known, acc)
+       when name in @assertions and op in @equality_operators,
+       do: {[expected], acc}
+
+  defp visit({name, _meta, args}, _known, acc) when name in @assertions and is_list(args),
+    do: {[], acc}
+
+  defp visit({op, meta, [lhs, rhs]}, _known, acc) when op in [:||, :&&],
+    do: {{op, meta, [strip_tested(lhs), rhs]}, acc}
+
+  defp visit({kind, meta, [condition | rest]}, _known, acc)
+       when kind in [:if, :unless, :case] and rest != [],
+       do: {{kind, meta, [strip_tested(condition) | rest]}, acc}
+
+  defp visit({:cond, meta, [[do: clauses]]}, _known, acc) when is_list(clauses),
+    do: {{:cond, meta, [[do: Enum.map(clauses, &strip_cond_clause/1)]]}, acc}
+
+  defp visit({op, meta, operands}, _known, acc) when op in @raising_operators and is_list(operands),
+    do: {{op, meta, Enum.map(operands, &strip_read/1)}, acc}
+
+  defp visit({name, meta, [first | rest]}, _known, acc) when name in @raising_functions,
+    do: {{name, meta, [strip_read(first) | rest]}, acc}
+
+  defp visit({{:., _, [{:__aliases__, _, [module]}, _]} = callee, meta, [first | rest]}, _known, acc)
+       when module in @raising_modules,
+       do: {{callee, meta, [strip_read(first) | rest]}, acc}
+
+  defp visit(
+         {:|>, meta, [piped, {{:., _, [{:__aliases__, _, [module]}, _]}, _, args} = call]},
+         _known,
+         acc
+       )
+       when module in @raising_modules and is_list(args),
+       do: {{:|>, meta, [strip_read(piped), call]}, acc}
+
+  # `m[:k].field`, `m[:k].(args)`: `nil` raises where it is read.
+  defp visit(
+         {{:., dot_meta, [{{:., _, [Access, :get]}, _, [_, _]} = read | field]}, meta, args},
+         _known,
+         acc
+       )
+       when is_list(args),
+       do: {{{:., dot_meta, [strip_read(read) | field]}, meta, args}, acc}
+
+  defp visit({name, meta, [_path | rest] = args} = node, _known, acc) when is_atom(name) do
+    if {name, length(args)} in @path_macros,
+      do: {{name, meta, rest}, acc},
+      else: {node, acc}
+  end
+
+  # `m[:atom]` parses as `{{:., meta, [Access, :get]}, meta, [m_ast, key]}`
+  # with `from_brackets: true` in the inner meta. The `Access` reference
+  # is a bare atom, NOT a `{:__aliases__, _, [:Access]}` node — that
+  # distinguishes it from an explicit `Access.get(...)` call.
+  defp visit({{:., inner_meta, [Access, :get]}, outer_meta, [container, key]} = node, known, acc) do
+    flag? =
+      (from_brackets?(inner_meta) or from_brackets?(outer_meta)) and
+        is_atom(key) and key not in [nil, true, false] and
+        not exempt_receiver?(container, known)
+
+    if flag?,
+      do: {node, [build_issue(outer_meta, container, key) | acc]},
+      else: {node, acc}
+  end
+
+  defp visit(node, _known, acc), do: {node, acc}
+
+  # The variables a scope shows to be a keyword list or reads
+  # assertively. Nested scopes are left out.
+  defp known_receivers(body) do
+    {_ast, names} =
+      Macro.prewalk(body, MapSet.new(), fn node, acc ->
+        if scope?(node),
+          do: {[], acc},
+          else: {node, Enum.into(shown_by(node), acc)}
+      end)
+
+    names
+  end
+
+  # `var = :erlang.fun_info(fun)`, `var = Application.get_env(:app, :key)`.
+  defp shown_by({:=, _, [{name, _, ctx}, value]}) when is_atom(name) and is_atom(ctx),
+    do: if(returns_keyword?(value), do: [name], else: [])
+
+  # `{result, bindings} = Code.eval_file(path)`.
+  defp shown_by({:=, _, [{_result, {name, _, ctx}}, {{:., _, [{:__aliases__, _, [:Code]}, function]}, _, _}]})
+       when is_atom(name) and is_atom(ctx) and function in @eval_functions,
+       do: [name]
+
+  # `%{source: source} = info`.
+  defp shown_by({:=, _, [{:%{}, _, [_ | _]}, {name, _, ctx}]}) when is_atom(name) and is_atom(ctx),
+    do: [name]
+
+  # `Keyword.keys(web)`.
+  defp shown_by({{:., _, [{:__aliases__, _, [:Keyword]}, _]}, _, [{name, _, ctx} | _]})
+       when is_atom(name) and is_atom(ctx),
+       do: [name]
+
+  # `web |> Keyword.keys()`.
+  defp shown_by({:|>, _, [{name, _, ctx}, {{:., _, [{:__aliases__, _, [:Keyword]}, _]}, _, _}]})
+       when is_atom(name) and is_atom(ctx),
+       do: [name]
+
+  # `info.reevaluate`: a field read has no parentheses.
+  defp shown_by({{:., _, [{name, _, ctx}, field]}, meta, []})
+       when is_atom(name) and is_atom(ctx) and is_atom(field),
+       do: if(Keyword.get(meta, :no_parens) == true, do: [name], else: [])
+
+  defp shown_by(_node), do: []
+
+  defp returns_keyword?({{:., _, [module, function]}, _, args})
+       when is_atom(module) and is_atom(function) and is_list(args),
+       do: erlang_module?(module)
+
+  defp returns_keyword?({{:., _, [{:__aliases__, _, [:Application]}, function]}, _, _}),
+    do: function in @keyword_application_functions
+
+  defp returns_keyword?({{:., _, [{:__aliases__, _, [:Keyword]}, function]}, _, _}),
+    do: function in @keyword_building_functions
+
+  defp returns_keyword?({:|>, _, [_piped, call]}), do: returns_keyword?(call)
+  defp returns_keyword?(_value), do: false
+
+  defp erlang_module?(module), do: not String.starts_with?(Atom.to_string(module), "Elixir.")
 
   defp from_brackets?(meta), do: Keyword.get(meta, :from_brackets) == true
 
@@ -164,29 +335,35 @@ defmodule CredenceRules.Pattern.NonAssertiveMapAccess do
   defp strip_tested({left, right}), do: {strip_tested(left), strip_tested(right)}
   defp strip_tested(other), do: other
 
+  # A bracket read in a position where `nil` raises, replaced by its
+  # receiver.
+  defp strip_read({{:., _, [Access, :get]}, _, [container, _key]}), do: strip_read(container)
+  defp strip_read(other), do: other
+
   # A second bracket: `config[:http][:port]`.
-  defp exempt_receiver?({{:., _, [Access, :get]}, _, [container, _key]}),
-    do: exempt_receiver?(container)
+  defp exempt_receiver?({{:., _, [Access, :get]}, _, [container, _key]}, known),
+    do: exempt_receiver?(container, known)
 
   # A module attribute: `@defaults[:port]`.
-  defp exempt_receiver?({:@, _, _}), do: false
+  defp exempt_receiver?({:@, _, _}, _known), do: false
 
   # A capture argument: `&1[:ref]`.
-  defp exempt_receiver?({:&, _, [index]}) when is_integer(index), do: false
+  defp exempt_receiver?({:&, _, [index]}, _known) when is_integer(index), do: false
 
   # A variable.
-  defp exempt_receiver?({name, _, ctx}) when is_atom(name) and is_atom(ctx),
-    do: exempt_name?(name)
+  defp exempt_receiver?({name, _, ctx}, known) when is_atom(name) and is_atom(ctx),
+    do: exempt_name?(name) or MapSet.member?(known, name)
 
   # A local call: `fetch_env()[:port]`.
-  defp exempt_receiver?({name, _, args}) when is_atom(name) and is_list(args), do: true
+  defp exempt_receiver?({name, _, args}, _known) when is_atom(name) and is_list(args), do: true
 
   # A field read (`node.meta`, `conn.assigns`) or a remote call
   # (`Mod.config()`): the field read has no parentheses.
-  defp exempt_receiver?({{:., _, [_target, field]}, meta, args}) when is_atom(field) and is_list(args),
-    do: args != [] or Keyword.get(meta, :no_parens) != true or exempt_name?(field)
+  defp exempt_receiver?({{:., _, [_target, field]}, meta, args}, _known)
+       when is_atom(field) and is_list(args),
+       do: args != [] or Keyword.get(meta, :no_parens) != true or exempt_name?(field)
 
-  defp exempt_receiver?(_), do: false
+  defp exempt_receiver?(_container, _known), do: false
 
   defp exempt_name?(name) do
     str = Atom.to_string(name)

@@ -79,14 +79,21 @@ defmodule CredenceRules.SuppressionHygieneTest do
                SuppressionHygiene.cross_file(sources, findings, @catalog)
     end
 
-    test "reports a line directive for a cross-file rule" do
-      sources = %{"lib/a.ex" => "x = 1\n# credence:cross — reason\n"}
-      findings = [%{rule: :cross, path: "lib/a.ex"}]
+    test "reports a line directive for a cross-file rule with no finding on its line or the next" do
+      sources = %{"lib/a.ex" => "x = 1\n# credence:cross — reason\ny = 2\nz = 3\n"}
+      findings = [%{rule: :cross, path: "lib/a.ex"}, %{rule: :cross, path: "lib/a.ex", line: 4}]
 
       assert [%{path: "lib/a.ex", line: 2, message: message}] =
                SuppressionHygiene.cross_file(sources, findings, @catalog)
 
       assert message =~ "credence-file:"
+    end
+
+    test "accepts a line directive that covers a cross-file finding" do
+      sources = %{"lib/a.ex" => "x = 1\n# credence:cross — reason\ny = 2\n"}
+      findings = [%{rule: :cross, path: "lib/a.ex", line: 3}]
+
+      assert SuppressionHygiene.cross_file(sources, findings, @catalog) == []
     end
 
     test "skips per-file rule names" do

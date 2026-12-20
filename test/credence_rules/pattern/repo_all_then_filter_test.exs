@@ -127,4 +127,41 @@ defmodule CredenceRules.Pattern.RepoAllThenFilterTest do
       assert [] = RepoAllThenFilter.check(ast, source_path: "test/my_app/policies_test.exs")
     end
   end
+
+  describe "check/2 — where or having in the message" do
+    test "names both where and having when the query is built out of sight" do
+      assert [issue] =
+               analyze("stats |> totals_by_episode() |> Repo.all() |> Enum.reject(&(&1.downloads < 10))")
+
+      assert issue.message =~ "where:"
+      assert issue.message =~ "having:"
+    end
+
+    test "leads with having when the query groups" do
+      source = ~S"""
+      from(s in Stat, group_by: s.episode_id, select: %{id: s.episode_id, downloads: sum(s.downloads)})
+      |> Repo.all()
+      |> Enum.reject(&(&1.downloads < 10))
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.message =~ "The query groups or aggregates"
+      assert issue.message =~ "having: sum"
+    end
+
+    test "leads with having for a piped group_by and for a direct call with an aggregate" do
+      piped = "Stat |> group_by([s], s.episode_id) |> Repo.all() |> Enum.filter(& &1.active)"
+      direct = "Enum.filter(Repo.all(from s in Stat, select: {s.id, count(s.id)}), &(elem(&1, 1) > 2))"
+
+      assert [first] = analyze(piped)
+      assert [second] = analyze(direct)
+      assert first.message =~ "The query groups or aggregates"
+      assert second.message =~ "The query groups or aggregates"
+    end
+
+    test "does not read Kernel.max/2 in the query as an aggregate" do
+      assert [issue] = analyze("Repo.all(from u in User, limit: ^max(n, 1)) |> Enum.filter(& &1.active)")
+      refute issue.message =~ "The query groups or aggregates"
+    end
+  end
 end

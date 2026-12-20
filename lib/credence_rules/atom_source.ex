@@ -14,6 +14,8 @@ defmodule CredenceRules.AtomSource do
   - `:params` — the variables bound in the head of that definition.
   - `:bounded` — the variables in scope whose value is drawn from a
     fixed set (see below).
+  - `:collections` — the variables in scope that hold a list of such
+    values.
   - `:assigned_to` — the variable the node is matched into
     (`node = String.to_atom(name)`), or `nil`.
 
@@ -27,7 +29,17 @@ defmodule CredenceRules.AtomSource do
     sigil, a literal range or a module attribute, in a `for` generator
     or as the argument of a function passed to `Enum`;
   - it is matched from an `Enum` or `List` call on such a collection
-    earlier in the same block (`color = Enum.at(@colors, n)`).
+    earlier in the same block (`color = Enum.at(@colors, n)`);
+  - it is matched from the name of an atom (`name = Atom.to_string(var)`:
+    the atom exists) or from an environment variable
+    (`level = System.get_env("LOG_LEVEL")`: set once by the operator),
+    directly or through `String.trim/1`, `String.downcase/1`,
+    `String.upcase/1` or `String.capitalize/1`. The match is a
+    statement earlier in the same block, the condition of the enclosing
+    `if`, or a `for` filter;
+  - it iterates `String.split/2,3` of such a value, a variable matched
+    from a collection above, or a variable matched from a `for` whose
+    body is such a value.
   """
 
   alias CredenceRules.AstKeyword
@@ -37,11 +49,16 @@ defmodule CredenceRules.AtomSource do
           function: :def | :defp | :defmacro | :defmacrop | nil,
           params: MapSet.t(atom()),
           bounded: MapSet.t(atom()),
+          collections: MapSet.t(atom()),
           assigned_to: atom() | nil,
           compile_time?: boolean()
         }
 
   @definitions [:def, :defp, :defmacro, :defmacrop]
+
+  @env_reads [get_env: 1, get_env: 2, fetch_env!: 1]
+
+  @string_transforms [:trim, :trim_leading, :trim_trailing, :downcase, :upcase, :capitalize]
 
   @doc """
   Returns `{node, context}` for every node in `ast` that `match?`
@@ -58,12 +75,47 @@ defmodule CredenceRules.AtomSource do
       function: nil,
       params: MapSet.new(),
       bounded: MapSet.new(),
+      collections: MapSet.new(),
       assigned_to: nil,
       compile_time?: false
     }
 
     ast |> visit(context, [], match?) |> Enum.reverse()
   end
+
+  @doc """
+  True if `value` is drawn from a fixed set: a bounded variable of
+  `context`, the name of an atom, or an environment variable, directly
+  or through a `String` function that keeps it one value.
+
+      iex> [{{_, _, [value]}, context}] =
+      ...>   CredenceRules.AtomSource.sites(
+      ...>     Code.string_to_quoted!("mint(String.trim(System.get_env(name)))"),
+      ...>     &match?({:mint, _, _}, &1)
+      ...>   )
+      iex> CredenceRules.AtomSource.bounded_value?(value, context)
+      true
+      iex> CredenceRules.AtomSource.bounded_value?(Code.string_to_quoted!("name"), context)
+      false
+  """
+  @spec bounded_value?(Macro.t(), context()) :: boolean()
+  def bounded_value?({name, _, var_context}, context) when is_atom(name) and is_atom(var_context),
+    do: MapSet.member?(context.bounded, name)
+
+  def bounded_value?({:|>, _, [piped, {callee, meta, args}]}, context) when is_list(args),
+    do: bounded_value?({callee, meta, [piped | args]}, context)
+
+  def bounded_value?({{:., _, [{:__aliases__, _, [:Atom]}, :to_string]}, _, [_atom]}, _context), do: true
+
+  def bounded_value?({{:., _, [{:__aliases__, _, [:System]}, function]}, _, args}, _context)
+      when is_list(args),
+      do: {function, length(args)} in @env_reads
+
+  def bounded_value?({{:., _, [{:__aliases__, _, [:String]}, function]}, _, [subject | _]}, context)
+      when function in @string_transforms,
+      do: bounded_value?(subject, context)
+
+  def bounded_value?(_value, _context), do: false
 
   @doc """
   True if every value interpolated into `binary` is a variable in
@@ -117,6 +169,7 @@ defmodule CredenceRules.AtomSource do
       | function: kind,
         params: head |> variables() |> MapSet.new(),
         bounded: tested_with_in(guards),
+        collections: MapSet.new(),
         compile_time?: false
     }
 
@@ -131,14 +184,15 @@ defmodule CredenceRules.AtomSource do
   defp descend({:if, _, [condition, blocks]}, context, acc, match?) when is_list(blocks) do
     acc = visit(condition, context, acc, match?)
     then_block = AstKeyword.get(blocks, :do)
-    acc = visit(then_block, bound(context, tested_with_in(condition)), acc, match?)
+    then_context = context |> after_match(condition) |> bound(tested_with_in(condition))
+    acc = visit(then_block, then_context, acc, match?)
     visit(AstKeyword.get(blocks, :else), context, acc, match?)
   end
 
   defp descend({:for, _, args}, context, acc, match?) when is_list(args) do
     {acc, _context} =
       Enum.reduce(args, {acc, context}, fn arg, {acc, context} ->
-        {visit(arg, context, acc, match?), bound(context, comprehension_names(arg))}
+        {visit(arg, context, acc, match?), after_clause(context, arg)}
       end)
 
     acc
@@ -156,7 +210,7 @@ defmodule CredenceRules.AtomSource do
   defp descend({{:., _, [{:__aliases__, _, [:Enum]}, _]}, _, [source | rest]}, context, acc, match?) do
     acc = visit(source, context, acc, match?)
 
-    if fixed_collection?(source),
+    if bounded_collection?(source, context),
       do: Enum.reduce(rest, acc, &visit_iterator(&1, context, &2, match?)),
       else: visit(rest, context, acc, match?)
   end
@@ -164,7 +218,7 @@ defmodule CredenceRules.AtomSource do
   defp descend({:__block__, _, statements}, context, acc, match?) when is_list(statements) do
     {acc, _context} =
       Enum.reduce(statements, {acc, context}, fn statement, {acc, context} ->
-        {visit(statement, context, acc, match?), bound(context, drawn_names(statement))}
+        {visit(statement, context, acc, match?), after_match(context, statement)}
       end)
 
     acc
@@ -234,19 +288,56 @@ defmodule CredenceRules.AtomSource do
     names
   end
 
-  # `x <- fixed collection` generators and `x in list` filters.
-  defp comprehension_names({:<-, _, [pattern, source]}),
-    do: if(fixed_collection?(source), do: variables(pattern), else: [])
+  # The context after a `for` clause: an `x <- collection` generator,
+  # an `x = value` match or an `x in list` filter.
+  defp after_clause(context, {:<-, _, [pattern, source]}),
+    do: if(bounded_collection?(source, context), do: bound(context, variables(pattern)), else: context)
 
-  defp comprehension_names(filter) when is_tuple(filter), do: tested_with_in(filter)
-  defp comprehension_names(_options), do: []
+  defp after_clause(context, {:=, _, _} = match), do: after_match(context, match)
+  defp after_clause(context, filter) when is_tuple(filter), do: bound(context, tested_with_in(filter))
+  defp after_clause(context, _options), do: context
 
-  # `var = Enum.at(@colors, n)`.
-  defp drawn_names({:=, _, [pattern, {{:., _, [{:__aliases__, _, [module]}, _]}, _, [source | _]}]})
+  # The context after `pattern = value`.
+  defp after_match(context, {:=, _, [{name, _, var_context}, value]})
+       when is_atom(name) and is_atom(var_context) do
+    cond do
+      bounded_value?(value, context) -> bound(context, [name])
+      bounded_collection?(value, context) -> %{context | collections: MapSet.put(context.collections, name)}
+      drawn_from_collection?(value, context) -> bound(context, [name])
+      true -> context
+    end
+  end
+
+  defp after_match(context, {:=, _, [pattern, value]}),
+    do: if(drawn_from_collection?(value, context), do: bound(context, variables(pattern)), else: context)
+
+  defp after_match(context, _statement), do: context
+
+  # `Enum.at(@colors, n)`.
+  defp drawn_from_collection?({{:., _, [{:__aliases__, _, [module]}, _]}, _, [source | _]}, context)
        when module in [:Enum, :List],
-       do: if(fixed_collection?(source), do: variables(pattern), else: [])
+       do: bounded_collection?(source, context)
 
-  defp drawn_names(_statement), do: []
+  defp drawn_from_collection?(_value, _context), do: false
+
+  defp bounded_collection?({name, _, var_context}, context) when is_atom(name) and is_atom(var_context),
+    do: MapSet.member?(context.collections, name)
+
+  defp bounded_collection?({:|>, _, [piped, {callee, meta, args}]}, context) when is_list(args),
+    do: bounded_collection?({callee, meta, [piped | args]}, context)
+
+  defp bounded_collection?({{:., _, [{:__aliases__, _, [:String]}, :split]}, _, [subject | _]}, context),
+    do: bounded_value?(subject, context)
+
+  # `for var <- vars, name = Atom.to_string(var), do: name`.
+  defp bounded_collection?({:for, _, [_ | _] = args}, context) do
+    {options, clauses} = List.pop_at(args, -1)
+    inner = Enum.reduce(clauses, context, &after_clause(&2, &1))
+
+    is_list(options) and bounded_value?(AstKeyword.get(options, :do), inner)
+  end
+
+  defp bounded_collection?(source, _context), do: fixed_collection?(source)
 
   defp fixed_collection?(list) when is_list(list),
     do: list != [] and Enum.all?(list, &(is_atom(&1) or is_binary(&1) or is_number(&1)))

@@ -91,6 +91,7 @@ defmodule CredenceRules.Finding do
     repeated_case_arm_body: :medium,
     cross_file_duplicate_block: :medium,
     cross_file_near_duplicate: :medium,
+    doc_false_on_public_function: :medium,
     large_defstruct: :medium,
     vague_test_name: :low,
     manager_service_module_name: :low,

@@ -169,4 +169,89 @@ defmodule CredenceRules.AstClassifyTest do
       refute AstClassify.boilerplate_duplicate?(log, flag_logging_idioms: true)
     end
   end
+
+  describe "plain_call?/1" do
+    test "true for a call with data arguments" do
+      assert AstClassify.plain_call?(
+               q(~S|put_error(errors, company["name"] in [nil, ""], "name", "can't be blank")|)
+             )
+
+      assert AstClassify.plain_call?(q(~S|JS.transition({"ease-out", "opacity-0"}, to: "##{id}-container")|))
+      assert AstClassify.plain_call?(q("Store.fetch(data.notebook, section.parent_id + 1)"))
+    end
+
+    test "true under a match, a with clause and a pipe step" do
+      assert AstClassify.plain_call?(q("{:ok, row} = Store.fetch(store, id)"))
+      assert AstClassify.plain_call?(q("acc |> put_error(blank?, :name)"))
+
+      {:with, _, [clause | _]} = q("with {:ok, row} <- Store.fetch(store, id), do: row")
+      assert AstClassify.plain_call?(clause)
+    end
+
+    test "true under a Sourceror parse" do
+      assert AstClassify.plain_call?(s(~S|JS.transition({"ease-out", "opacity-0"}, to: "##{id}-container")|))
+    end
+
+    test "false when an argument is another call" do
+      refute AstClassify.plain_call?(q("put_error(errors, String.trim(name) == \"\", :name)"))
+      refute AstClassify.plain_call?(q(~S|Logger.info("#{Repo.count(Person)} people")|))
+      refute AstClassify.plain_call?(q("add(:owner_id, references(:owners), null: false)"))
+    end
+
+    test "false when an argument is a function, a capture or a block" do
+      refute AstClassify.plain_call?(q("Enum.map(items, fn item -> item.id end)"))
+      refute AstClassify.plain_call?(q("Enum.map(items, & &1.id)"))
+      refute AstClassify.plain_call?(q("transaction(repo) do\n  :ok\nend"))
+    end
+
+    test "false for control flow, operators, data and field access" do
+      refute AstClassify.plain_call?(q("if ready?, do: a, else: b"))
+      refute AstClassify.plain_call?(q("a.total + b.total"))
+      refute AstClassify.plain_call?(q("%{id: id, name: name}"))
+      refute AstClassify.plain_call?(q("socket.assigns.user"))
+      refute AstClassify.plain_call?(q("a |> first(1) |> second(2)"))
+    end
+  end
+
+  describe "varied_call?/1" do
+    test "true for one call with different arguments" do
+      assert AstClassify.varied_call?([q("put(acc, :name, name, 1)"), q("put(acc, :city, city, 2)")])
+
+      assert AstClassify.varied_call?([
+               q("Store.fetch(store, section_id)"),
+               q("Store.fetch(store, parent_id)")
+             ])
+    end
+
+    test "false when two copies are the same call" do
+      refute AstClassify.varied_call?([
+               q("put(acc, :name, name, 1)"),
+               q("put(acc, :city, city, 2)"),
+               q("put(acc,\n  :name, name, 1)")
+             ])
+    end
+
+    test "false for copies that are more than one call" do
+      refute AstClassify.varied_call?([q("put(acc, trim(name), 1)"), q("put(acc, trim(city), 2)")])
+    end
+  end
+
+  describe "repeated_verbatim?/1" do
+    test "compares code without its position" do
+      assert AstClassify.repeated_verbatim?([q("f(a, 1)"), q("\n\nf(a, 1)")])
+      refute AstClassify.repeated_verbatim?([q("f(a, 1)"), q("f(b, 1)"), q("f(a, 2)")])
+    end
+  end
+
+  describe "ecto_fragment?/1" do
+    test "true for a fragment with SQL text" do
+      assert AstClassify.ecto_fragment?(q(~S|fragment("lower(?)", u.email)|))
+      assert AstClassify.ecto_fragment?(s(~S|fragment("lower(?)", u.email)|))
+    end
+
+    test "false for other calls and for a fragment without SQL text" do
+      refute AstClassify.ecto_fragment?(q(~S|lower("x", u.email)|))
+      refute AstClassify.ecto_fragment?(q("fragment(sql, u.email)"))
+    end
+  end
 end

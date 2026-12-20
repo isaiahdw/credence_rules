@@ -77,6 +77,26 @@ defmodule CredenceRules.Pattern.RepeatedSubtreeInFunction do
   code worse. See `CredenceRules.AstClassify.pure_data?/1`. Pass
   `flag_pure_data_duplicates: true` to report them anyway.
 
+  ## A function called with different arguments isn't duplication
+
+  Clusters whose copies are one call to one function, with data for
+  arguments that differ between the copies, are dropped: five
+  `put_error(errors, company["name"] in [nil, ""], "name", "…")` steps,
+  or two `{:ok, x} <- fetch(store, id)` clauses of one `with` for
+  different ids. The function they call is the helper. The same call
+  written twice with the same arguments is reported. See
+  `CredenceRules.AstClassify.varied_call?/1`.
+
+  ## Ecto fragments and migrations
+
+  An Ecto `fragment("SQL", …)` repeated in one query is dropped: a
+  query that selects and orders by one expression writes it in both
+  clauses, and a function cannot return a fragment.
+
+  Modules that `use Ecto.Migration` are not checked. A migration lists
+  the columns of each table it creates and is not edited once it has
+  run.
+
   ## Logging idioms aren't duplication
 
   Clusters that are log / format-message shapes —
@@ -107,6 +127,9 @@ defmodule CredenceRules.Pattern.RepeatedSubtreeInFunction do
   def check(ast, opts) do
     {_ast, issues} =
       Macro.prewalk(ast, [], fn
+        {:defmodule, _meta, [_alias, kw]} = node, acc when is_list(kw) ->
+          if migration?(CredenceRules.AstKeyword.get(kw, :do)), do: {:migration, acc}, else: {node, acc}
+
         {kind, _meta, [_head, [{:do, body} | _]]} = node, acc when kind in [:def, :defp] ->
           {node, find_duplicates(body, opts) ++ acc}
 
@@ -124,6 +147,11 @@ defmodule CredenceRules.Pattern.RepeatedSubtreeInFunction do
     Enum.sort_by(issues, & &1.meta.line)
   end
 
+  # `use Ecto.Migration` among the module's own statements.
+  defp migration?({:__block__, _meta, forms}) when is_list(forms), do: Enum.any?(forms, &migration?/1)
+  defp migration?({:use, _meta, [{:__aliases__, _, [:Ecto, :Migration]} | _opts]}), do: true
+  defp migration?(_form), do: false
+
   defp find_duplicates(body, opts) do
     body
     |> collect_subtrees()
@@ -133,7 +161,8 @@ defmodule CredenceRules.Pattern.RepeatedSubtreeInFunction do
     |> Enum.map(fn {hash, occs} ->
       [{node, _r, size} | _] = occs
       ranges = Enum.map(occs, fn {_n, r, _s} -> r end)
-      %{hash: hash, node: node, ranges: ranges, size: size, count: length(occs)}
+      nodes = Enum.map(occs, fn {n, _r, _s} -> n end)
+      %{hash: hash, node: node, nodes: nodes, ranges: ranges, size: size, count: length(occs)}
     end)
     |> reject_boilerplate(opts)
     |> drop_subsumed()
@@ -150,10 +179,17 @@ defmodule CredenceRules.Pattern.RepeatedSubtreeInFunction do
   #   lines recur all over a healthy codebase; that's how Elixir logs,
   #   not a missing helper.
   #
-  # Both are dropped by default and re-enabled per opt. See
+  # - One function called with different arguments
+  #   (`AstClassify.varied_call?/1`) — the function is the helper.
+  # - An Ecto `fragment("SQL", …)` — sharing it takes a macro.
+  #
+  # The first two are dropped by default and re-enabled per opt. See
   # `CredenceRules.AstClassify`.
   defp reject_boilerplate(clusters, opts) do
-    Enum.reject(clusters, &AstClassify.boilerplate_duplicate?(&1.node, opts))
+    Enum.reject(clusters, fn cluster ->
+      AstClassify.boilerplate_duplicate?(cluster.node, opts) or AstClassify.varied_call?(cluster.nodes) or
+        AstClassify.ecto_fragment?(cluster.node)
+    end)
   end
 
   # Walk the body, collecting {subtree, {first_line, last_line}, node_count}

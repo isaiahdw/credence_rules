@@ -56,6 +56,16 @@ defmodule CredenceRules.CrossFile.CircularDependency do
   filtered out at graph-build time, so they can't cause cycles in
   the report.
 
+  With the source-built graph (`graph_source: :ast`, the default) an
+  edge counts only when the file's code uses the module, so every
+  module a finding names contains its part of the loop:
+
+  - an `alias` the file never uses is not an edge (a view module
+    aliasing a module for its templates),
+  - an Ecto association (`belongs_to`, `has_many`, …) is not an edge.
+    Two schemas that associate both ways model one relation; neither
+    calls the other.
+
   ## Why boundary
 
   Cycles are a structural problem: they don't get easier with more
@@ -86,7 +96,7 @@ defmodule CredenceRules.CrossFile.CircularDependency do
   @impl true
   def check(files, opts) do
     files = PathExclusion.filter_files(files, opts)
-    graph = GraphSource.resolve(files, opts)
+    graph = files |> GraphSource.resolve(opts) |> code_edges(files, GraphSource.source(opts))
     lines = ModuleSource.line_by_module(files)
 
     graph
@@ -95,6 +105,25 @@ defmodule CredenceRules.CrossFile.CircularDependency do
     |> Enum.map(&build_issue(&1, graph, lines))
     |> Enum.sort_by(& &1.meta.path)
   end
+
+  # A source-built graph has an edge for every module a file names.
+  # Keep the ones the file's code uses: an `alias` nothing in the file
+  # uses and an Ecto association are not dependencies of the file's
+  # code. A graph read from `.beam` files holds compiled calls only and
+  # is left as is.
+  defp code_edges(graph, files, :ast) do
+    used =
+      for {_path, ast} <- files,
+          {source, _body} <- List.wrap(ModuleSource.defining_module(ast)),
+          into: %{},
+          do: {source, MapSet.new(ModuleGraph.code_references(ast))}
+
+    ModuleGraph.keep_edges(graph, fn source, target ->
+      used |> Map.get(source, MapSet.new()) |> MapSet.member?(target)
+    end)
+  end
+
+  defp code_edges(graph, _files, _source), do: graph
 
   defp build_issue(scc, %ModuleGraph{module_to_file: m2f} = graph, lines) do
     [attach_to | _] = sorted = Enum.sort(scc)

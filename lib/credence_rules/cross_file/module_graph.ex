@@ -94,6 +94,100 @@ defmodule CredenceRules.CrossFile.ModuleGraph do
     }
   end
 
+  @association_macros [:belongs_to, :has_one, :has_many, :many_to_many, :embeds_one, :embeds_many]
+  @schema_macros [:schema, :typed_schema, :embedded_schema, :typed_embedded_schema]
+
+  @doc """
+  The modules a file's code uses, as dotted names with every `alias`
+  expanded (`Bar` after `alias Foo.Bar` is `Foo.Bar`).
+
+  Narrower than the references `build/1` turns into edges. Two kinds
+  of mention are left out:
+
+  - an `alias` declaration — it names a module without using it; the
+    uses of the short name are what count,
+  - the arguments of an Ecto association (`belongs_to`, `has_one`,
+    `has_many`, `many_to_many`, `embeds_one`, `embeds_many`) inside a
+    `schema` / `embedded_schema` block — a relation between two tables,
+    resolved at runtime, that calls nothing in the other module.
+  """
+  @spec code_references(Macro.t()) :: [module_name()]
+  def code_references(ast) do
+    aliases = collect_aliases(ast)
+
+    ast
+    |> used_names(false)
+    |> Enum.map(&expand_alias(&1, aliases))
+    |> Enum.uniq()
+    |> Enum.sort()
+  end
+
+  # Names used under `ast`. `in_schema?` is true inside a schema block,
+  # where association arguments are skipped. The sentinel atoms stop
+  # `Macro.prewalk` from descending into a node handled here.
+  defp used_names(ast, in_schema?) do
+    {_ast, names} =
+      Macro.prewalk(ast, [], fn
+        {:alias, _, args}, acc when is_list(args) ->
+          {:alias_declaration, acc}
+
+        {name, _, args}, acc when name in @association_macros and is_list(args) and in_schema? ->
+          {:association, acc}
+
+        {name, _, args}, acc when name in @schema_macros and is_list(args) and not in_schema? ->
+          {:schema_block, used_names(args, true) ++ acc}
+
+        {:__aliases__, _, segments} = node, acc when is_list(segments) ->
+          case module_name(node) do
+            nil -> {node, acc}
+            name -> {node, [name | acc]}
+          end
+
+        node, acc ->
+          {node, acc}
+      end)
+
+    names
+  end
+
+  @doc """
+  The `alias` declarations of a file as `short name => full name`
+  (`"Bar" => "Foo.Bar"` after `alias Foo.Bar`), for `expand/2`.
+  """
+  @spec aliases(Macro.t()) :: %{module_name() => module_name()}
+  def aliases(ast), do: collect_aliases(ast)
+
+  @doc """
+  The dotted name `name` stands for under `aliases`: `Bar` and
+  `Bar.Baz` after `alias Foo.Bar` are `Foo.Bar` and `Foo.Bar.Baz`. A
+  name no alias covers is returned as written.
+  """
+  @spec expand(module_name(), %{module_name() => module_name()}) :: module_name()
+  def expand(name, aliases), do: expand_alias(name, aliases)
+
+  defp expand_alias(name, aliases) do
+    case Map.fetch(aliases, name) do
+      {:ok, full} -> full
+      :error -> resolve_alias(name, aliases)
+    end
+  end
+
+  @doc """
+  The graph with only the edges `keep?` accepts. `keep?` receives the
+  source and the target module of an edge.
+  """
+  @spec keep_edges(t(), (module_name(), module_name() -> boolean())) :: t()
+  def keep_edges(%__MODULE__{forward: forward} = graph, keep?) do
+    forward =
+      Map.new(forward, fn {source, targets} ->
+        {source, targets |> Enum.filter(&keep?.(source, &1)) |> MapSet.new()}
+      end)
+
+    reverse = Enum.reduce(forward, %{}, fn {source, targets}, acc -> add_reverse(acc, source, targets) end)
+
+    %{graph | forward: forward, reverse: reverse}
+  end
+
   @doc "Modules that `source` depends on (outgoing edges)."
   @spec fan_out(t(), module_name()) :: [module_name()]
   def fan_out(%__MODULE__{forward: forward}, source) do

@@ -3,9 +3,9 @@ defmodule CredenceRules.Pattern.NonAssertiveMapAccessTest do
 
   alias CredenceRules.Pattern.NonAssertiveMapAccess
 
-  defp analyze(source) do
+  defp analyze(source, opts \\ []) do
     {:ok, ast} = Code.string_to_quoted(source)
-    NonAssertiveMapAccess.check(ast, [])
+    NonAssertiveMapAccess.check(ast, opts)
   end
 
   describe "check/2 — flagged" do
@@ -133,7 +133,13 @@ defmodule CredenceRules.Pattern.NonAssertiveMapAccessTest do
       assert [] = analyze("conn.assigns[:current_user]")
       assert [] = analyze("socket.assigns[:page]")
       assert [] = analyze("assigns[:script_src_nonce]")
-      assert [_] = analyze("conn.private[:current_user]")
+      assert [_] = analyze("conn.cookies[:current_user]")
+    end
+
+    test "does NOT flag private" do
+      assert [] = analyze("conn.private[:plug_session]")
+      assert [] = analyze("email.private[:type]")
+      assert [_] = analyze("email.headers[:type]")
     end
 
     test "does NOT flag the left side of || and &&" do
@@ -150,6 +156,142 @@ defmodule CredenceRules.Pattern.NonAssertiveMapAccessTest do
       assert [] = analyze("pop_in(session[:key])")
       assert [] = analyze("get_in(session[:hub].id)")
       assert [_] = analyze("put_in(map.pdict, other[:pdict])")
+    end
+  end
+
+  describe "check/2 — receivers the function shows to be a keyword list" do
+    test "does NOT flag a variable matched from an Erlang call" do
+      source = ~S"""
+      def describe(fun) do
+        info = :erlang.fun_info(fun)
+        {info[:module], info[:name]}
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+
+    test "flags a variable matched from an Elixir call" do
+      source = ~S"""
+      def describe(id) do
+        info = Accounts.fetch_info(id)
+        {info[:module], info[:name]}
+      end
+      """
+
+      assert [_, _] = analyze(source)
+    end
+
+    test "does NOT flag a variable matched from Application or Keyword" do
+      assert [] = analyze("def port do\n  env = Application.get_env(:my_app, :http)\n  env[:port]\nend")
+      assert [] = analyze("def port(a, b) do\n  merged = Keyword.merge(a, b)\n  merged[:port]\nend")
+      assert [] = analyze("def port(a, b) do\n  merged = a |> Keyword.merge(b)\n  merged[:port]\nend")
+      assert [_] = analyze("def port(a) do\n  found = Keyword.get(a, :http)\n  found[:port]\nend")
+    end
+
+    test "does NOT flag the bindings of Code.eval_file" do
+      source = ~S"""
+      def elixir_version do
+        {_, versions} = Code.eval_file("versions")
+        versions[:elixir]
+      end
+      """
+
+      assert [] = analyze(source)
+      assert [_] = analyze(String.replace(source, "Code.eval_file", "Versions.load"))
+    end
+
+    test "does NOT flag a variable the function passes to Keyword" do
+      source = ~S"""
+      test "only the endpoint differs" do
+        web = read(:web)
+        assert Keyword.keys(web) == [:my_app]
+        names = Keyword.keys(web[:my_app])
+        assert names == [Endpoint]
+      end
+      """
+
+      assert [] = analyze(source)
+      assert [_] = analyze(String.replace(source, "Keyword.keys(web) ==", "Map.keys(other) =="))
+    end
+
+    test "what one function shows does not carry to another" do
+      source = ~S"""
+      defmodule M do
+        def a(fun) do
+          info = :erlang.fun_info(fun)
+          info[:arity]
+        end
+
+        def b(info), do: info[:arity]
+      end
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.meta.line == 7
+    end
+  end
+
+  describe "check/2 — receivers the function also reads assertively" do
+    test "does NOT flag a variable also read with a dot" do
+      source = ~S"""
+      def update(info, state) do
+        chunks = info[:chunks]
+        if info.reevaluate, do: queue(state, chunks), else: state
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+
+    test "does NOT flag a variable matched against a map pattern with keys" do
+      source = ~S"""
+      def start(info) do
+        %{source: source, editor: editor} = info
+        {source, editor, info[:chunks]}
+      end
+      """
+
+      assert [] = analyze(source)
+      assert [] = analyze("def put(%{url: url} = doc), do: {url, doc[:etag]}")
+    end
+
+    test "flags a variable read only by bracket" do
+      assert [_, _] = analyze("def start(info), do: {info[:source], info[:chunks]}")
+      assert [_] = analyze("def start(%{} = info), do: info[:chunks]")
+      assert [_] = analyze("def start(info, other), do: {other.source, info[:chunks]}")
+    end
+  end
+
+  describe "check/2 — reads whose nil raises" do
+    test "does NOT flag a read that is dereferenced or called" do
+      assert [] = analyze("form[:repositories].value")
+      assert [] = analyze("queries[:recent].(limit, offset)")
+      assert [_] = analyze("wrap(queries[:recent])")
+    end
+
+    test "does NOT flag an arithmetic or concatenation operand" do
+      assert [] = analyze("data[:expires_at] - now")
+      assert [] = analyze("div(data[:expires_at], 1_000)")
+      assert [] = analyze("\"Hello \" <> user[:name]")
+      assert [_] = analyze("max(data[:expires_at], 1_000)")
+      assert [_] = analyze(~S("Hello #{user[:name]}"))
+    end
+
+    test "does NOT flag the first argument of a String, Integer or Float function" do
+      assert [] = analyze("Integer.to_string(data[:limit])")
+      assert [] = analyze("data[:limit] |> Integer.to_string()")
+      assert [] = analyze("String.split(row[:tags], \",\")")
+      assert [_] = analyze("String.replace(text, \"x\", row[:tag])")
+      assert [_] = analyze("Kernel.to_string(data[:limit])")
+    end
+  end
+
+  describe "check/2 — mix.exs" do
+    test "does NOT flag mix.exs" do
+      assert [] = analyze("def version(app), do: app[:vsn]", source_path: "mix.exs")
+      assert [] = analyze("def version(app), do: app[:vsn]", source_path: "apps/web/mix.exs")
+      assert [_] = analyze("def version(app), do: app[:vsn]", source_path: "lib/release.ex")
     end
   end
 end

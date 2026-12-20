@@ -124,7 +124,7 @@
 ## Documentation
 
 - `boilerplate_doc_params`: Flags `@doc` strings with a `## Parameters` / `## Args` section that lists conventional Phoenix arg names (`conn`, `params`, `socket`, `assigns`) alongside stock descriptions that merely restate the signature.
-- `doc_false_on_public_function`: Multiple `@doc false` on public `def`s inside one module is cargo-culted hiding — typically copy-pasted from Phoenix generators or LLM output that's trying to "make the API look private without committing to `defp`."
+- `doc_false_on_public_function`: `@doc false` on a public `def` that no other scanned file refers to hides a function that should be `defp`.
 - `io_inspect_in_lib`: `IO.inspect/1,2` in `lib/` code is almost always a debugging artifact that was meant to be removed.
 - `narrator_comment`: Flags inline narration in first-person plural ("we") or with "Let's" / "Here we" — a hallmark of LLM-generated code that describes what the next line does instead of why it does it.
 - `narrator_doc`: Flags `@moduledoc` / `@doc` strings whose first line is the shape *"This <noun> <verb> …"* — narrator docs that restate the name.

@@ -167,6 +167,18 @@ defmodule CredenceRules.ChangedTest do
                Changed.keep_cross_file(changed(), findings)
     end
 
+    test "keeps a doc_false_on_public_function finding when its line is changed" do
+      findings = [
+        %{rule: :doc_false_on_public_function, path: "lib/a.ex", line: 5},
+        %{rule: :doc_false_on_public_function, path: "lib/a.ex", line: 9},
+        %{rule: :doc_false_on_public_function, path: "lib/fresh.ex", line: 40},
+        %{rule: :doc_false_on_public_function, path: "lib/other.ex", line: 5}
+      ]
+
+      assert findings |> then(&Changed.keep_cross_file(changed(), &1)) |> Enum.map(&{&1.path, &1.line}) ==
+               [{"lib/a.ex", 5}, {"lib/fresh.ex", 40}]
+    end
+
     test "keeps a crashed-rule finding on an unchanged file" do
       findings = [%{rule: :cross_file_rule_crashed, path: "lib/other.ex", line: nil}]
       assert Changed.keep_cross_file(changed(), findings) == findings

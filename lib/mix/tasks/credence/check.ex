@@ -831,10 +831,11 @@ defmodule Mix.Tasks.Credence.Check do
     end)
   end
 
-  # File-scope suppression for cross-file (line-less) findings. A
-  # `# credence:<rule>` directive anywhere in the finding's source file
-  # drops it — the module-level analogue of the per-file line directive.
-  # Reasonless directives are already reported by the per-file phase.
+  # Suppression for cross-file findings: a `# credence-file:<rule>`
+  # directive anywhere in the finding's source file drops it, and so
+  # does a `# credence:<rule>` directive on the finding's line or the
+  # line above. Reasonless directives are already reported by the
+  # per-file phase.
   defp suppress_cross_file(cross_file_issues) do
     sources =
       cross_file_issues

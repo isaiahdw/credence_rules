@@ -168,15 +168,16 @@ defmodule Mix.Tasks.Credence.Check.ChangedTest do
     test "--strict gates on changed findings and passes when only unchanged code has them",
          %{tmp_dir: tmp_dir} do
       build_repo(tmp_dir)
+      # The fixture's rule is rated medium confidence.
+      strict = ["--paths", "lib", "--strict", "--strict-min-confidence", "medium"]
 
-      assert {_stdout, {:shutdown, 1}} = run_check(tmp_dir, ["--changed", "--paths", "lib", "--strict"])
+      assert {_stdout, {:shutdown, 1}} = run_check(tmp_dir, ["--changed" | strict])
 
       GitRepo.commit_all(tmp_dir, "branch work")
 
-      assert {_stdout, {:shutdown, 1}} = run_check(tmp_dir, ["--paths", "lib", "--strict"])
+      assert {_stdout, {:shutdown, 1}} = run_check(tmp_dir, strict)
 
-      assert {_stdout, :ok} =
-               run_check(tmp_dir, ["--changed", "--base", "HEAD", "--paths", "lib", "--strict"])
+      assert {_stdout, :ok} = run_check(tmp_dir, ["--changed", "--base", "HEAD" | strict])
     end
 
     test "--baseline splits the changed findings into new and baselined", %{tmp_dir: tmp_dir} do
@@ -184,7 +185,10 @@ defmodule Mix.Tasks.Credence.Check.ChangedTest do
       baseline = Path.join(tmp_dir, "baseline.json")
       {_stdout, :ok} = run_check(tmp_dir, ["--paths", "lib", "--update-baseline", baseline])
 
-      argv = ["--changed", "--paths", "lib", "--baseline", baseline, "--strict", "--format", "ai"]
+      argv =
+        ["--changed", "--paths", "lib", "--baseline", baseline, "--format", "ai", "--strict"] ++
+          ["--strict-min-confidence", "medium"]
+
       {stdout, :ok} = run_check(tmp_dir, argv)
       json = Jason.decode!(stdout)
 
@@ -239,7 +243,10 @@ defmodule Mix.Tasks.Credence.Check.ChangedTest do
 
     defp with_hub_threshold(fun) do
       previous = Application.get_env(:credence_rules, :rule_opts)
-      Application.put_env(:credence_rules, :rule_opts, %{hub_module: [max_fan_in: 2, max_vocab_loc: 0]})
+
+      Application.put_env(:credence_rules, :rule_opts, %{
+        hub_module: [max_fan_in: 2, max_vocab_loc: 0, max_leaf_fan_out: -1]
+      })
 
       try do
         fun.()

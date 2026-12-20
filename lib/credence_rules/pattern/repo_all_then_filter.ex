@@ -2,7 +2,9 @@ defmodule CredenceRules.Pattern.RepoAllThenFilter do
   @moduledoc """
   Performance / boundary rule: `Repo.all(query) |> Enum.filter(...)`
   loads every row from the database into the BEAM heap and then
-  filters in-process. The predicate belongs in the query.
+  filters in-process. The predicate belongs in the query: in `where`
+  when it tests a column, in `having` when it tests an aggregate of a
+  grouped query.
 
   Ecto's query builder is the predicate-pushdown boundary. Filtering
   in `Enum.filter` after `Repo.all` means:
@@ -16,7 +18,9 @@ defmodule CredenceRules.Pattern.RepoAllThenFilter do
     proportional to the *unfiltered* row count.
 
   The Ecto API is built around this: `from p in Post, where: ...`
-  composes with `Repo.all/1` so the WHERE goes to the DB.
+  composes with `Repo.all/1` so the WHERE goes to the DB, and
+  `group_by: ..., having: sum(...) >= ^minimum` does the same for a
+  filter on an aggregate.
 
   ## Bad
 
@@ -46,6 +50,12 @@ defmodule CredenceRules.Pattern.RepoAllThenFilter do
 
   `Repo` is any alias whose last segment is `Repo`.
 
+  The message names `having` when the expression passed to `Repo.all/1`
+  shows grouping or an aggregate — a `group_by`, or `sum/1`, `avg/1`,
+  `min/1`, `max/1`, `count/0,1` — and names both `where` and `having`
+  otherwise, since a query built by helper functions may group out of
+  sight.
+
   Not flagged:
 
   - A predicate that calls application code — a named function
@@ -69,6 +79,8 @@ defmodule CredenceRules.Pattern.RepoAllThenFilter do
 
   @flagged_enum_funs MapSet.new(~w(filter reject find any? all? count partition)a)
 
+  @aggregates ~w(sum avg min max count)a
+
   @impl true
   def priority, do: 460
 
@@ -80,12 +92,12 @@ defmodule CredenceRules.Pattern.RepoAllThenFilter do
       Macro.prewalk(ast, [], fn
         {:|>, meta, [lhs, rhs]} = node, acc ->
           if repo_all_result?(lhs) and pushdownable_enum?(rhs, 0),
-            do: {node, [build_issue(meta) | acc]},
+            do: {node, [build_issue(meta, lhs) | acc]},
             else: {node, acc}
 
         {{:., meta, [{:__aliases__, _, [:Enum]}, _fun]}, _, [first | _]} = node, acc ->
           if repo_all_result?(first) and pushdownable_enum?(node, 1),
-            do: {node, [build_issue(meta) | acc]},
+            do: {node, [build_issue(meta, first) | acc]},
             else: {node, acc}
 
         node, acc ->
@@ -118,14 +130,40 @@ defmodule CredenceRules.Pattern.RepoAllThenFilter do
   defp query_predicate?({:&, _, [{:/, _, [_function, _arity]}]}), do: false
   defp query_predicate?(predicate), do: not TestModule.calls_application?(predicate)
 
-  defp build_issue(meta) do
+  # The query expression shows a `group_by` (keyword or call) or an
+  # Ecto aggregate. `min`/`max` with two arguments are `Kernel`.
+  defp aggregated?(query) do
+    {_ast, found?} =
+      Macro.prewalk(query, false, fn
+        _node, true -> {[], true}
+        {:group_by, _value} = node, false -> {node, true}
+        {:group_by, _, args} = node, false when is_list(args) -> {node, true}
+        {{:., _, [_module, :group_by]}, _, _} = node, false -> {node, true}
+        {name, _, [_]} = node, false when name in @aggregates -> {node, true}
+        {:count, _, []} = node, false -> {node, true}
+        node, false -> {node, false}
+      end)
+
+    found?
+  end
+
+  defp build_issue(meta, query) do
+    fix =
+      if aggregated?(query) do
+        "The query groups or aggregates: filter on the aggregate with " <>
+          "`having: sum(r.x) >= ^min`, and on a column with `where: ...`, " <>
+          "so the DB does the work."
+      else
+        "Push the predicate into the query — `from r in Q, where: ...` for " <>
+          "a test on a column, `having: ...` for a test on an aggregate of a " <>
+          "grouped query — so the DB does the work and indexes apply."
+      end
+
     %Issue{
       rule: :repo_all_then_filter,
       message:
         "`Repo.all/1 |> Enum.filter/reject/find/...` pulls every row into " <>
-          "the BEAM heap before filtering. Push the predicate into the " <>
-          "query via `from r in Q, where: ...` so the DB does the work and " <>
-          "indexes apply.",
+          "the BEAM heap before filtering. " <> fix,
       meta: %{line: Keyword.get(meta, :line)}
     }
   end

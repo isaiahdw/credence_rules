@@ -53,11 +53,34 @@ defmodule CredenceRules.Pattern.QueryInEnumMap do
         feed |> Feed.changeset(%{active: false}) |> Repo.update()
       end
 
-  A `Repo` call in a generator (`for u <- Repo.all(User), …`) runs
-  once and is not flagged.
+  A `Repo` call that produces the collection
+  (`for u <- Repo.all(User), …`, `Enum.map(Repo.all(User), & &1.name)`)
+  runs once and is not flagged.
 
-  Test files are not checked: a test that inserts or reloads a
-  handful of rows in a loop has no N to scale with.
+  ## Not flagged
+
+  - **Test files.** A test that inserts or reloads a handful of rows
+    in a loop has no N to scale with.
+  - **Ecto migrations** — a file under `priv/…/migrations` or a module
+    that uses `Ecto.Migration`. A data backfill runs once, against the
+    schema as it is at that migration.
+  - **A literal list** — `Enum.each([:a, :b], …)`, `for t <- ~w(a b)a`.
+    The number of round trips is fixed in the source.
+  - **One transaction per element** — `Repo` calls inside
+    `Repo.transaction(fn -> … end)` / `Repo.transact/1`, and the
+    transaction call itself. The loop commits each element on its own,
+    so one failure or one lock does not hold the others; a single
+    batched statement is a different unit of work.
+  - **One bulk write per batch** — the collection comes from
+    `Enum.chunk_every`, `Enum.chunk_by`, `Enum.group_by` or the `Stream`
+    chunk functions and the only `Repo` calls are `insert_all`,
+    `update_all` or `delete_all`. That loop is the batched form.
+  - **A list of queries** — the element is itself the query handed to
+    `Repo.all`, `Repo.one` or `Repo.exists?`
+    (`Enum.flat_map(queries, &Repo.all/1)`,
+    `fn query -> Repo.one(query) end`). The collection is built by
+    code, one entry per query to run. A query derived from the element
+    (`user |> posts_query() |> Repo.all()`) is flagged.
 
   This rule is a tripwire on Ecto-less projects. Worth keeping for
   cross-project portability: if the codebase ever adopts Ecto, the
@@ -68,45 +91,83 @@ defmodule CredenceRules.Pattern.QueryInEnumMap do
 
   @do_not "Do not move the `Repo` call into a helper the lambda calls, or switch the loop to `Stream.map/2`: it is still one query per element."
 
-  alias CredenceRules.{AstKeyword, EnumCall, TestPath}
+  alias CredenceRules.{AstKeyword, TestPath}
 
   @flagged_enum_funs ~w(map each flat_map filter reject find count reduce
                         partition group_by any? all? count_by min_by max_by)a
+
+  @transaction_funs ~w(transaction transact)a
+  @bulk_writes ~w(insert_all update_all delete_all)a
+  @query_reads ~w(all one one! exists?)a
+  @batching_funs ~w(chunk_every chunk_by chunk_while group_by)a
 
   @impl true
   def priority, do: 480
 
   @impl true
   def check(ast, opts) do
-    if TestPath.test_file?(opts) do
+    if TestPath.test_file?(opts) or migration?(ast, opts) do
       []
     else
       # When one line holds several flagged calls, the last of them is
       # the one reported.
-      (enum_issues(ast) ++ comprehension_issues(ast))
+      ast
+      |> loops()
+      |> Enum.filter(&per_element_query?/1)
+      |> Enum.map(&build_issue/1)
       |> Enum.reverse()
       |> Enum.uniq_by(& &1.meta.line)
       |> Enum.sort_by(& &1.meta.line)
     end
   end
 
-  # Covers both `Enum.map(enum, fn -> ... end)` and
-  # `Enum.map(enum, &captured)`.
-  defp enum_issues(ast) do
-    ast
-    |> EnumCall.matching(@flagged_enum_funs, &contains_repo_call?/1)
-    |> Enum.map(fn {fun, meta} -> build_issue(meta, "`Enum.#{fun}` lambda") end)
+  defp migration?(ast, opts) do
+    in_migrations_dir?(Keyword.get(opts, :source_path)) or uses_ecto_migration?(ast)
   end
 
-  # `for … do body end` with a Repo call in `body`.
-  defp comprehension_issues(ast) do
-    {_ast, issues} =
+  defp in_migrations_dir?(path) when is_binary(path) do
+    parts = Path.split(path)
+    "priv" in parts and "migrations" in parts
+  end
+
+  defp in_migrations_dir?(_path), do: false
+
+  defp uses_ecto_migration?(ast) do
+    {_ast, found?} =
+      Macro.prewalk(ast, false, fn
+        {:use, _, [{:__aliases__, _, [:Ecto, :Migration]} | _]} = node, _ -> {node, true}
+        node, acc -> {node, acc}
+      end)
+
+    found?
+  end
+
+  # Every loop in the file as `%{site, meta, sources, bodies}`:
+  # `sources` are the expressions that produce the collection (nil when
+  # it is not written at the call), `bodies` the code run per element.
+  #
+  # A piped `Enum` call is rewritten to a block of its parts once
+  # recorded, so the walk goes on into them without meeting the call a
+  # second time.
+  defp loops(ast) do
+    {_ast, loops} =
       Macro.prewalk(ast, [], fn
+        {:|>, _, [source, {{:., _, [{:__aliases__, _, [:Enum]}, fun]}, meta, args}]} = node, acc
+        when is_atom(fun) and is_list(args) ->
+          if fun in @flagged_enum_funs,
+            do: {{:__block__, [], [source | args]}, [enum_loop(fun, meta, source, args) | acc]},
+            else: {node, acc}
+
+        {{:., _, [{:__aliases__, _, [:Enum]}, fun]}, meta, [source | [_ | _] = bodies]} = node, acc
+        when is_atom(fun) ->
+          if fun in @flagged_enum_funs,
+            do: {node, [enum_loop(fun, meta, source, bodies) | acc]},
+            else: {node, acc}
+
         {:for, meta, [_ | _] = args} = node, acc ->
           with blocks when is_list(blocks) <- List.last(args),
-               body when not is_nil(body) <- AstKeyword.get(blocks, :do),
-               true <- contains_repo_call?(body) do
-            {node, [build_issue(meta, "`for` comprehension body") | acc]}
+               body when not is_nil(body) <- AstKeyword.get(blocks, :do) do
+            {node, [for_loop(meta, Enum.drop(args, -1), body) | acc]}
           else
             _ -> {node, acc}
           end
@@ -115,31 +176,107 @@ defmodule CredenceRules.Pattern.QueryInEnumMap do
           {node, acc}
       end)
 
-    Enum.reverse(issues)
+    Enum.reverse(loops)
   end
 
-  defp contains_repo_call?(ast) do
-    {_ast, found?} =
-      Macro.prewalk(ast, false, fn
-        _node, true ->
-          {[], true}
+  defp enum_loop(fun, meta, source, bodies) do
+    %{site: "`Enum.#{fun}` lambda", meta: meta, sources: [source], bodies: Enum.map(bodies, &body/1)}
+  end
 
-        # `Repo.fun(...)` or `MyApp.Repo.fun(...)` — match any alias path
-        # whose last segment is `:Repo`.
-        {{:., _, [{:__aliases__, _, parts}, _fun]}, _, _} = node, _
-        when is_list(parts) ->
-          if List.last(parts) == :Repo,
-            do: {node, true},
-            else: {node, false}
+  defp for_loop(meta, qualifiers, body) do
+    generators = for {:<-, _, [pattern, source]} <- qualifiers, do: {pattern, source}
+
+    element =
+      case generators do
+        [{{name, _, context}, _source}] when is_atom(name) and is_atom(context) -> name
+        _ -> nil
+      end
+
+    %{
+      site: "`for` comprehension body",
+      meta: meta,
+      sources: Enum.map(generators, &elem(&1, 1)),
+      bodies: [%{code: body, element: element}]
+    }
+  end
+
+  # The code a function argument runs per element, with the name its
+  # element goes by: the single parameter of a `fn`, or `:capture` for
+  # `&1` and for a `&Mod.fun/1` capture.
+  defp body({:fn, _, [{:->, _, [[{name, _, context} | _], code]}]})
+       when is_atom(name) and is_atom(context),
+       do: %{code: code, element: name}
+
+  defp body({:&, _, [code]}), do: %{code: code, element: :capture}
+  defp body(code), do: %{code: code, element: nil}
+
+  defp per_element_query?(%{sources: sources, bodies: bodies}) do
+    calls = Enum.flat_map(bodies, &repo_calls/1)
+
+    calls != [] and
+      not Enum.all?(sources, &literal_list?/1) and
+      not (Enum.any?(sources, &batches?/1) and Enum.all?(calls, &(&1.fun in @bulk_writes))) and
+      not Enum.all?(calls, &(&1.fun in @query_reads and &1.element_query?))
+  end
+
+  defp literal_list?(source) when is_list(source), do: true
+  defp literal_list?({sigil, _, [_, _]}) when sigil in [:sigil_w, :sigil_W], do: true
+  defp literal_list?(_source), do: false
+
+  # `Enum.chunk_every(...)`, `Enum.group_by(...)`, or a pipe that ends
+  # in one.
+  defp batches?({:|>, _, [_lhs, rhs]}), do: batches?(rhs)
+
+  defp batches?({{:., _, [{:__aliases__, _, [module]}, fun]}, _, _})
+       when module in [:Enum, :Stream],
+       do: fun in @batching_funs
+
+  defp batches?(_source), do: false
+
+  # The `Repo` calls a loop body makes per element, as
+  # `%{fun, element_query?}`. `Repo.transaction/1` and `Repo.transact/1`
+  # and everything inside them are left out.
+  defp repo_calls(%{code: code, element: element}) do
+    {_ast, calls} =
+      Macro.prewalk(code, [], fn
+        {:|>, _, [lhs, {{:., _, [{:__aliases__, _, parts}, fun]}, _, args}]} = node, acc
+        when is_list(parts) and is_atom(fun) and is_list(args) ->
+          cond do
+            List.last(parts) != :Repo -> {node, acc}
+            fun in @transaction_funs -> {lhs, acc}
+            true -> {{:__block__, [], [lhs | args]}, [repo_call(fun, lhs, element) | acc]}
+          end
+
+        {{:., _, [{:__aliases__, _, parts}, fun]}, _, args} = node, acc
+        when is_list(parts) and is_atom(fun) and is_list(args) ->
+          cond do
+            List.last(parts) != :Repo -> {node, acc}
+            fun in @transaction_funs -> {[], acc}
+            true -> {{:__block__, [], args}, [repo_call(fun, queryable(args, element), element) | acc]}
+          end
 
         node, acc ->
           {node, acc}
       end)
 
-    found?
+    Enum.reverse(calls)
   end
 
-  defp build_issue(meta, site) do
+  # `&Repo.all/1` has no written argument: the element is the queryable.
+  defp queryable([], :capture), do: {:&, [], [1]}
+  defp queryable(args, _element), do: List.first(args)
+
+  defp repo_call(fun, queryable, element),
+    do: %{fun: fun, element_query?: element?(queryable, element)}
+
+  defp element?({:&, _, [1]}, :capture), do: true
+
+  defp element?({name, _, context}, element) when is_atom(name) and is_atom(context),
+    do: element != nil and name == element
+
+  defp element?(_expr, _element), do: false
+
+  defp build_issue(%{site: site, meta: meta}) do
     %Issue{
       rule: :query_in_enum_map,
       message:

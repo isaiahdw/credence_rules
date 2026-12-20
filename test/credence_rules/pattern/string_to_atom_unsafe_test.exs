@@ -212,4 +212,69 @@ defmodule CredenceRules.Pattern.StringToAtomUnsafeTest do
       assert [_] = analyze("def type(payload), do: String.to_atom(payload.anode)")
     end
   end
+
+  describe "check/2 — atom names read back" do
+    test "does NOT flag a value matched from Atom.to_string/1" do
+      source = ~S"""
+      def lookup(binding, vars) do
+        names = for {var, nil} <- vars, name = Atom.to_string(var), String.starts_with?(name, "py"), do: name
+
+        for name <- names, value = Keyword.get(binding, String.to_atom(name)), do: {name, value}
+      end
+      """
+
+      assert analyze(source) == []
+      assert analyze("def same(atom), do: String.to_atom(Atom.to_string(atom))") == []
+    end
+
+    test "flags a list whose elements are not atom names" do
+      source = ~S"""
+      def lookup(binding, vars) do
+        names = for {var, nil} <- vars, name = inspect(var), do: name
+
+        for name <- names, value = Keyword.get(binding, String.to_atom(name)), do: {name, value}
+      end
+      """
+
+      assert [_] = analyze(source)
+    end
+  end
+
+  describe "check/2 — environment variables" do
+    test "does NOT flag a value read from the environment" do
+      source = ~S"""
+      def metadata_keys(env) do
+        if keys = System.get_env(env) do
+          for item <- String.split(keys, ","), key = String.trim(item), do: String.to_atom(key)
+        end
+      end
+      """
+
+      assert analyze(source) == []
+      assert analyze(~S|def adapter, do: String.to_atom(System.fetch_env!("ADAPTER"))|) == []
+    end
+
+    test "flags the same shape fed from a request" do
+      source = ~S"""
+      def metadata_keys(params) do
+        if keys = Map.get(params, "keys") do
+          for item <- String.split(keys, ","), key = String.trim(item), do: String.to_atom(key)
+        end
+      end
+      """
+
+      assert [_] = analyze(source)
+    end
+
+    test "flags an environment value mixed with other input" do
+      source = ~S"""
+      def key(suffix) do
+        prefix = System.get_env("PREFIX")
+        String.to_atom(prefix <> suffix)
+      end
+      """
+
+      assert [_] = analyze(source)
+    end
+  end
 end

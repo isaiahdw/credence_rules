@@ -506,4 +506,36 @@ defmodule CredenceRules.Pattern.RepeatedSubtreeInModuleTest do
       assert issue.meta.size >= 30
     end
   end
+
+  describe "check/2 — one function called with different arguments" do
+    defp modal(hide_classes) do
+      """
+      defmodule Modal do
+        def show(js, id) do
+          JS.show(js, to: id)
+          |> JS.transition(
+            {"ease-out duration-200", "opacity-0", "opacity-100"},
+            to: "##{"\#{id}"}-container"
+          )
+        end
+
+        def hide(js, id) do
+          JS.hide(js, to: id)
+          |> JS.transition(
+            #{hide_classes},
+            to: "##{"\#{id}"}-container"
+          )
+        end
+      end
+      """
+    end
+
+    test "ignores two call sites that pass different data" do
+      assert [] = analyze(modal(~S|{"ease-in duration-200", "opacity-100", "opacity-0"}|), min_lines: 1)
+    end
+
+    test "flags two call sites that pass the same data" do
+      assert [_] = analyze(modal(~S|{"ease-out duration-200", "opacity-0", "opacity-100"}|), min_lines: 1)
+    end
+  end
 end

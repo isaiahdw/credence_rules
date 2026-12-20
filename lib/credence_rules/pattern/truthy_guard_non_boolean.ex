@@ -86,6 +86,10 @@ defmodule CredenceRules.Pattern.TruthyGuardNonBoolean do
 
   ## What's NOT flagged
 
+  - A read named with a trailing `?`: `when done?`,
+    `when entry.done?`, `when opts[:force?]`,
+    `when Map.get(opts, :force?)`. The name says the value is a
+    boolean.
   - Any other call: `is_atom(value)`, a `defguard` of the project
     (`is_cell(x)`), `Record.is_record(x, :tag)`, `match?/2`. A call in
     a guard is a guard, and guards return booleans.
@@ -127,6 +131,7 @@ defmodule CredenceRules.Pattern.TruthyGuardNonBoolean do
   @carve_outs [
     "Any call in the guard other than `Map.get` / `Keyword.get` — `is_*` predicates, project `defguard`s, `match?/2` — returns a boolean. Auto-skipped.",
     "Guards using comparison operators (`>`, `<`, `==`, `===`, `!=`, `!==`, `>=`, `<=`) or `in` — return boolean. Auto-skipped.",
+    "A variable, field or key named with a trailing `?` (`when entry.done?`) holds a boolean by convention. Auto-skipped.",
     "A field typed `boolean()` read as `when state.flag` is correct as written; the rule cannot see the type."
   ]
 
@@ -161,20 +166,32 @@ defmodule CredenceRules.Pattern.TruthyGuardNonBoolean do
   defp non_boolean_problem({op, _, [left, right]}) when op in [:when, :and, :or],
     do: non_boolean_problem(left) || non_boolean_problem(right)
 
-  defp non_boolean_problem({name, _, ctx} = variable) when is_atom(name) and is_atom(ctx), do: variable
+  defp non_boolean_problem({name, _, ctx} = variable) when is_atom(name) and is_atom(ctx),
+    do: unless_predicate(name, variable)
 
-  defp non_boolean_problem({{:., _, [Access, :get]}, _, [_container, _key]} = access), do: access
+  defp non_boolean_problem({{:., _, [Access, :get]}, _, [_container, key]} = access),
+    do: unless_predicate(key, access)
 
-  defp non_boolean_problem({{:., _, [{:__aliases__, _, [module]}, :get]}, _, args} = call)
+  defp non_boolean_problem(
+         {{:., _, [{:__aliases__, _, [module]}, :get]}, _, [_container, key | _] = args} = call
+       )
        when module in [:Map, :Keyword] and length(args) in [2, 3],
-       do: call
+       do: unless_predicate(key, call)
 
   # `state.flag`: a field read has no parentheses and no arguments.
   defp non_boolean_problem({{:., _, [subject, field]}, meta, []} = read) when is_atom(field) do
-    if Keyword.get(meta, :no_parens) == true and not match?({:__aliases__, _, _}, subject), do: read
+    if Keyword.get(meta, :no_parens) == true and not match?({:__aliases__, _, _}, subject),
+      do: unless_predicate(field, read)
   end
 
   defp non_boolean_problem(_), do: nil
+
+  # `read`, or nil when it is named with a trailing `?`.
+  defp unless_predicate(name, read) when is_atom(name) do
+    if not (name |> Atom.to_string() |> String.ends_with?("?")), do: read
+  end
+
+  defp unless_predicate(_name, read), do: read
 
   defp head_name({:when, _, [inner, _]}), do: head_name(inner)
   defp head_name({name, _, _}) when is_atom(name), do: name

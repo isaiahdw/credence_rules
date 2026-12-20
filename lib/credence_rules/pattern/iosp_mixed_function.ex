@@ -106,11 +106,17 @@ defmodule CredenceRules.Pattern.IospMixedFunction do
   All defs inside `defmodule Mix.Tasks.* do … end` are skipped.
   Mix tasks ARE orchestration + I/O + a bit of inline logic;
   that's their shape, not a smell.
+
+  ## Test code
+
+  Test code is skipped — a file under a `test` directory or named
+  `*_test.exs`. A test helper that starts a process, branches on what
+  came back and asserts along the way is a script for one scenario.
   """
 
   use CredenceRules.Rule
 
-  alias CredenceRules.{AstKeyword, AstNormalize, IospExemptions}
+  alias CredenceRules.{AstKeyword, AstNormalize, IospExemptions, TestPath}
 
   @hint """
   Pick a side: Integration OR Operation.
@@ -142,6 +148,7 @@ defmodule CredenceRules.Pattern.IospMixedFunction do
   @carve_outs [
     "Phoenix context functions: many legitimately mix Repo.insert/2 (module call) with a case on the result and an if for some derived rule. Rule's defaults (>= 3 calls + >= 3 control-flow + >= 20 nodes) target the severe cases.",
     "Inside Mix.Tasks.* modules — orchestration + I/O + a bit of inline logic IS the shape. Auto-skipped.",
+    "Test code (a `test` directory or `*_test.exs`) is skipped.",
     "Flat protocol parsers and sequential init/setup: a single top-level case/with whose arms run steps linearly, or a sequence of setup steps with no nested branching, reads top-to-bottom as the steps. Spared by the effective-nesting-depth gate (default 2); the smell needs control-flow nested inside other control-flow.",
     "Confidence is :medium — heuristic counts. Reviewer: does this body actually do too many concerns, or is the count just structural noise (deep nested case for a small protocol decode)?"
   ]
@@ -167,9 +174,9 @@ defmodule CredenceRules.Pattern.IospMixedFunction do
       nesting: Keyword.get(opts, :iosp_min_nesting_depth, @default_min_nesting_depth)
     }
 
-    if IospExemptions.mix_task_module?(ast) do
-      # Mix tasks are CLI entry points — orchestration + I/O + a
-      # bit of inline logic is their shape, not a smell.
+    if IospExemptions.mix_task_module?(ast) or TestPath.test_file?(opts) do
+      # Mix tasks are CLI entry points and test helpers are scenario
+      # scripts: orchestration with a bit of inline logic is their shape.
       []
     else
       collect_findings(ast, thresholds)

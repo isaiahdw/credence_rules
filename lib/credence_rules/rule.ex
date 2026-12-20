@@ -1,9 +1,3 @@
-# credence-file:hub_module — the Rule behaviour is the shared contract every
-#   catalog rule `use`s, so its high fan-in is the catalog scaling by design
-#   rather than a god-module
-# credence-file:doc_false_on_public_function — the accessors are injected into
-#   each rule module by `__before_compile__` for the analyser to call; they are
-#   not part of any rule's documented API
 defmodule CredenceRules.Rule do
   @moduledoc """
   Thin wrapper around `Credence.Pattern.Rule` for this catalog.

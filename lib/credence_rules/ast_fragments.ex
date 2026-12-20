@@ -14,6 +14,9 @@ defmodule CredenceRules.AstFragments do
     (statements of a function body, definitions of a module body). A
     multi-clause function counts as one sibling, so a window never
     starts or ends between two clauses of the same function.
+    A window starts and ends with code: a run whose first or last form
+    is a `use` / `alias` / `import` / `require` line or a module
+    attribute other than a typespec is not a window.
 
   `:clauses` and `:window` fragments carry a synthetic
   `{:__block__, [], forms}` node. Its canonical form equals that of a
@@ -145,6 +148,25 @@ defmodule CredenceRules.AstFragments do
     Enum.reverse(kept)
   end
 
+  @default_min_lines 3
+  @default_large_nodes 30
+
+  @doc """
+  True if a cluster is more than a call written twice: one of its
+  copies spans at least `:min_lines` lines (default 3), or the cluster
+  has at least `:large_nodes` nodes (default 30).
+  """
+  @spec reportable_size?(cluster(), keyword()) :: boolean()
+  def reportable_size?(%{size: size, occurrences: occurrences}, opts \\ []) do
+    min_lines = Keyword.get(opts, :min_lines, @default_min_lines)
+
+    size >= Keyword.get(opts, :large_nodes, @default_large_nodes) or
+      Enum.any?(occurrences, fn
+        %{range: {lo, hi}} -> hi - lo + 1 >= min_lines
+        %{range: nil} -> false
+      end)
+  end
+
   defp take(occurrences, taken) do
     Enum.reduce(occurrences, taken, fn occurrence, acc ->
       Map.update(acc, scope(occurrence), [occurrence], &[occurrence | &1])
@@ -253,15 +275,22 @@ defmodule CredenceRules.AstFragments do
       for length <- 2..min(ctx.max_window, total - 1)//1,
           run <- Enum.chunk_every(units, length, 1, :discard),
           reduce: acc do
-        acc -> if substantial?(run, ctx), do: emit(acc, ctx, sequence_fragment(run, :window)), else: acc
+        acc -> if window?(run, ctx), do: emit(acc, ctx, sequence_fragment(run, :window)), else: acc
       end
     end
   end
 
   # A window counts as a duplicate candidate on the strength of its
   # code: module attributes other than typespecs, and `use` / `alias` /
-  # `import` / `require` lines, do not count toward `:min_nodes`.
+  # `import` / `require` lines, do not count toward `:min_nodes`. A run
+  # that starts or ends with one is not a window: the same code without
+  # that line is already a shorter window or a single form, and the
+  # line would add its nodes and its line span to the cluster.
   @type_attributes [:spec, :type, :typep, :opaque, :callback, :macrocallback]
+
+  defp window?([first | _] = run, ctx) do
+    not declaration?(first) and not declaration?(List.last(run)) and substantial?(run, ctx)
+  end
 
   defp substantial?(_run, %{min_nodes: :none}), do: true
 

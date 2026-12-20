@@ -125,6 +125,16 @@ defmodule CredenceRules.SuppressionTest do
       assert [^finding] = Suppression.filter_cross_file([finding], %{"lib/m.ex" => src})
     end
 
+    test "a line-scope credence directive drops a finding on its line or the next" do
+      src =
+        "defmodule M do\n  # credence:doc_false_on_public_function — called by the release script\n  def a, do: 1\n  def b, do: 2\nend\n"
+
+      covered = %{rule: :doc_false_on_public_function, line: 3, path: "lib/m.ex"}
+      other = %{rule: :doc_false_on_public_function, line: 4, path: "lib/m.ex"}
+
+      assert [^other] = Suppression.filter_cross_file([covered, other], %{"lib/m.ex" => src})
+    end
+
     test "a file directive for a different rule leaves the finding" do
       src = "# credence-file:cross_file_duplicate_block — ok\ndefmodule M do\nend\n"
       finding = %{rule: :hub_module, line: nil, path: "lib/m.ex"}

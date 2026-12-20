@@ -3,9 +3,9 @@ defmodule CredenceRules.Pattern.RescueCatchAllTest do
 
   alias CredenceRules.Pattern.RescueCatchAll
 
-  defp analyze(source) do
+  defp analyze(source, opts \\ []) do
     {:ok, ast} = Code.string_to_quoted(source)
-    RescueCatchAll.check(ast, [])
+    RescueCatchAll.check(ast, opts)
   end
 
   describe "check/2 — flagged" do
@@ -219,6 +219,32 @@ defmodule CredenceRules.Pattern.RescueCatchAllTest do
       """
 
       assert [] = analyze(source)
+    end
+  end
+
+  describe "check/2 — test files" do
+    @retry_helper ~S"""
+    defmodule MyApp.Eventually do
+      def passing(attempts, function) when attempts > 0 do
+        function.()
+      rescue
+        _ ->
+          Process.sleep(100)
+          passing(attempts - 1, function)
+      end
+
+      def passing(_attempts, function), do: function.()
+    end
+    """
+
+    test "does NOT flag a file under test/" do
+      assert [] = analyze(@retry_helper, source_path: "test/support/eventually.ex")
+      assert [] = analyze(@retry_helper, source_path: "apps/web/test/support/eventually.ex")
+    end
+
+    test "flags the same code under lib/" do
+      assert [_] = analyze(@retry_helper, source_path: "lib/my_app/eventually.ex")
+      assert [_] = analyze(@retry_helper)
     end
   end
 end

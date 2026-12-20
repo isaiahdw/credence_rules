@@ -75,6 +75,13 @@ defmodule CredenceRules.Pattern.RepeatedSubtreeInModule do
   a shape only because the values they map to are normalised away. See
   `CredenceRules.AstClassify.lookup_table?/1`.
 
+  One function called with different arguments is dropped: two
+  `JS.transition({…classes…}, to: target)` calls with different
+  classes share the call shape and nothing else, and the function they
+  call is already the helper. The same call written with the same
+  arguments in two functions is reported. See
+  `CredenceRules.AstClassify.varied_call?/1`.
+
   Pure data literals are dropped for the same reason as in the
   within-function rule: three calls to `build_and_sign([serial:
   serial, issuer: dn, …], …)` share the keyword-list shape but compute
@@ -98,11 +105,6 @@ defmodule CredenceRules.Pattern.RepeatedSubtreeInModule do
   alias CredenceRules.{AstClassify, AstFragments, AstKeyword}
 
   @min_nodes 16
-
-  # A cluster this large reports whatever its line span.
-  @large_nodes 30
-
-  @default_min_lines 3
 
   # Function names listed in the message before it truncates.
   @names_limit 4
@@ -133,17 +135,8 @@ defmodule CredenceRules.Pattern.RepeatedSubtreeInModule do
     |> Enum.filter(&multi_function?/1)
     |> reject_boilerplate(opts)
     |> AstFragments.drop_subsumed()
-    |> Enum.filter(&substantial?(&1, Keyword.get(opts, :min_lines, @default_min_lines)))
+    |> Enum.filter(&AstFragments.reportable_size?(&1, Keyword.take(opts, [:min_lines])))
     |> Enum.map(&build_issue(&1, opts))
-  end
-
-  defp substantial?(%{size: size}, _min_lines) when size >= @large_nodes, do: true
-
-  defp substantial?(%{occurrences: occurrences}, min_lines) do
-    Enum.any?(occurrences, fn
-      %{range: {lo, hi}} -> hi - lo + 1 >= min_lines
-      %{range: nil} -> false
-    end)
   end
 
   # Fragments inside each clause body, tagged with the clause's index.
@@ -183,12 +176,14 @@ defmodule CredenceRules.Pattern.RepeatedSubtreeInModule do
   # Drop clusters that hash alike without being extractable logic:
   # pure data literals (most often a keyword list of arguments to the
   # same builder call — the call site is the boundary, not a missing
-  # helper) and logging idioms (`Logger.error("…: \#{inspect(reason)}")`
-  # repeated across unrelated failure branches). Both are on by default
-  # and re-enabled per opt — see `CredenceRules.AstClassify`.
+  # helper), logging idioms (`Logger.error("…: \#{inspect(reason)}")`
+  # repeated across unrelated failure branches) and one function called
+  # with different arguments. The first two are on by default and
+  # re-enabled per opt — see `CredenceRules.AstClassify`.
   defp reject_boilerplate(clusters, opts) do
-    Enum.reject(clusters, fn %{occurrences: [%{node: node} | _]} ->
-      AstClassify.boilerplate_duplicate?(node, opts)
+    Enum.reject(clusters, fn %{occurrences: [%{node: node} | _] = occurrences} ->
+      AstClassify.boilerplate_duplicate?(node, opts) or
+        AstClassify.varied_call?(Enum.map(occurrences, & &1.node))
     end)
   end
 

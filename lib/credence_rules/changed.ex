@@ -26,8 +26,9 @@ defmodule CredenceRules.Changed do
     is changed, whatever its line: the file it attaches to, or one
     listed in its `meta.files` or `meta.involved_files`. A duplicate or
     cycle that a change creates is reported even when the finding
-    attaches to an unchanged file. `:cross_file_rule_crashed` is always
-    kept.
+    attaches to an unchanged file. A `doc_false_on_public_function`
+    finding names one function, so it is kept when its line is changed.
+    `:cross_file_rule_crashed` is always kept.
 
   The task also reports a `hub_module` or `module_instability` finding
   on an unchanged file when the files as they were at the merge base
@@ -35,6 +36,9 @@ defmodule CredenceRules.Changed do
   """
 
   alias CredenceRules.Changed.{Diff, Git}
+
+  # Cross-file rules whose finding sits on the one line it is about.
+  @line_scoped_rules [:doc_false_on_public_function]
 
   @enforce_keys [:base, :merge_base, :files]
   defstruct [:base, :merge_base, :files, deleted: []]
@@ -127,8 +131,14 @@ defmodule CredenceRules.Changed do
   @spec keep_cross_file(t(), [map()]) :: [map()]
   def keep_cross_file(%__MODULE__{} = changed, findings) do
     Enum.filter(findings, fn
-      %{rule: :cross_file_rule_crashed} -> true
-      finding -> finding |> involved_files() |> Enum.any?(&file_changed?(changed, &1))
+      %{rule: :cross_file_rule_crashed} ->
+        true
+
+      %{rule: rule, path: path, line: line} when rule in @line_scoped_rules ->
+        line_changed?(changed, path, line)
+
+      finding ->
+        finding |> involved_files() |> Enum.any?(&file_changed?(changed, &1))
     end)
   end
 

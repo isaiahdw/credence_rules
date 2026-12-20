@@ -205,11 +205,21 @@ defmodule CredenceRules.CrossFile.ModuleInstabilityTest do
           "use Plug.Builder",
           "@behaviour Plug",
           "use ExUnit.CaseTemplate",
-          "use ExMachina.Ecto, repo: MyApp.Repo"
+          "use ExMachina.Ecto, repo: MyApp.Repo",
+          "use Oban.Worker, queue: :default",
+          "use Oban.Pro.Worker",
+          "use Broadway",
+          "use Quantum, otp_app: :my_app"
         ] do
       test "ignores a module with `#{header}`" do
         assert [] = ModuleInstability.check(god("lib/god.ex", unquote(header)), min_loc: 20)
       end
+    end
+
+    test "flags a module that enqueues jobs without being a worker" do
+      header = "def enqueue(args), do: Oban.insert(MyApp.Worker.new(args))"
+
+      assert [_] = ModuleInstability.check(god("lib/god.ex", header), min_loc: 20)
     end
 
     test "flags a module that uses a non-web module with an unlisted kind" do

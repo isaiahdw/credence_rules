@@ -29,6 +29,13 @@ defmodule CredenceRules.AstClassify do
     recur across a healthy codebase by design — that's how Elixir
     logs, not a missing helper.
 
+  - `varied_call?/1` — the copies are one call to one function, with
+    arguments that are data and differ between the copies. Calling a
+    function several times with different arguments is the use of an
+    existing abstraction, not a missing one.
+
+  - `ecto_fragment?/1` — the subtree is an Ecto `fragment("SQL", …)`.
+
   Both classify the canonical (pre-normalisation) AST, so they see the
   real module names and call forms — `AstNormalize` would have erased
   the literals `pure_data?/1` keys off and kept the module aliases
@@ -147,6 +154,154 @@ defmodule CredenceRules.AstClassify do
   end
 
   defp table_clause?(_form), do: false
+
+  # Calls that carry a body or branch: never "one call with data
+  # arguments".
+  @block_forms [
+    :fn,
+    :&,
+    :case,
+    :cond,
+    :if,
+    :unless,
+    :with,
+    :for,
+    :try,
+    :receive,
+    :quote,
+    :unquote,
+    :unquote_splicing,
+    :def,
+    :defp,
+    :defmacro,
+    :defmacrop,
+    :defmodule,
+    :@,
+    :when,
+    :->,
+    :<-,
+    :=,
+    :|>,
+    :"::",
+    :.
+  ]
+
+  @doc """
+  True if `nodes` — the copies of one cluster — are one call to one
+  function whose arguments differ between the copies.
+
+  Each copy has to be a plain call (`plain_call?/1`), and no two copies
+  may be the same code. `put_error(errors, company["name"] in [nil, ""],
+  "name")` followed by the same call for `"city"` is the helper in use;
+  the same call written twice with the same arguments is still a
+  repeat and returns false.
+  """
+  @spec varied_call?([Macro.t()]) :: boolean()
+  def varied_call?([first | _] = nodes) do
+    plain_call?(first) and not repeated_verbatim?(nodes)
+  end
+
+  @doc """
+  True if the subtree is one call to a named function — local or
+  remote — whose arguments are data: variables, literals, containers,
+  field and key access, operators and string interpolation over those.
+  The call may be the right side of a match or of a `with` clause
+  (`{:ok, x} <- fetch(a, id)`), or one step of a pipe (`acc |> put(k, v)`).
+
+  A nested call, an anonymous function, a capture or a block among the
+  arguments makes it more than one call.
+  """
+  @spec plain_call?(Macro.t()) :: boolean()
+  def plain_call?({op, _meta, [_pattern, call]}) when op in [:=, :<-], do: plain_call?(call)
+  def plain_call?({:|>, _meta, [subject, call]}), do: data_expression?(subject) and plain_call?(call)
+
+  def plain_call?({{:., _, [receiver, fun]}, _meta, args}) when is_atom(fun) and is_list(args) do
+    (args != [] or match?({:__aliases__, _, _}, receiver)) and data_expression?(receiver) and
+      data_arguments?(args)
+  end
+
+  def plain_call?({name, _meta, args}) when is_atom(name) and is_list(args) do
+    named_function?(name, length(args)) and data_arguments?(args)
+  end
+
+  def plain_call?(_node), do: false
+
+  defp named_function?(name, arity) do
+    name not in @block_forms and name not in @data_forms and not Macro.operator?(name, arity) and
+      not sigil?(name)
+  end
+
+  defp sigil?(name), do: name |> Atom.to_string() |> String.starts_with?("sigil_")
+
+  # A `do` block among the arguments is a body, not data.
+  defp data_arguments?(args) do
+    Enum.all?(args, fn arg -> not do_block?(arg) and data_expression?(arg) end)
+  end
+
+  defp do_block?(arg), do: is_list(arg) and CredenceRules.AstKeyword.has_key?(arg, :do)
+
+  defp data_expression?(list) when is_list(list), do: Enum.all?(list, &data_expression?/1)
+  defp data_expression?({left, right}), do: data_expression?(left) and data_expression?(right)
+  defp data_expression?({name, _meta, context}) when is_atom(name) and is_atom(context), do: true
+  defp data_expression?({:__block__, _meta, [single]}), do: data_expression?(single)
+  defp data_expression?({:__block__, _meta, _forms}), do: false
+
+  # `"…#{value}…"`: each interpolated segment is `to_string(value) :: binary`.
+  defp data_expression?({:"::", _, [{{:., _, [Kernel, :to_string]}, _, [value]}, _type]}),
+    do: data_expression?(value)
+
+  defp data_expression?({:"::", _, [value, _type]}), do: data_expression?(value)
+
+  # `map[key]`.
+  defp data_expression?({{:., _, [Access, :get]}, _meta, [container, key]}),
+    do: data_expression?(container) and data_expression?(key)
+
+  # `struct.field`: a dot with no arguments on something that is not a
+  # module.
+  defp data_expression?({{:., _, [receiver, field]}, _meta, []}) when is_atom(field) do
+    not match?({:__aliases__, _, _}, receiver) and not is_atom(receiver) and data_expression?(receiver)
+  end
+
+  defp data_expression?({name, _meta, args}) when is_atom(name) and is_list(args) do
+    (name in @data_forms or sigil?(name) or (name not in @block_forms and Macro.operator?(name, length(args)))) and
+      data_expression?(args)
+  end
+
+  defp data_expression?({_callee, _meta, _args}), do: false
+  defp data_expression?(_literal), do: true
+
+  @doc """
+  True if at least two of `nodes` are the same code: equal once line
+  and column metadata are removed, variable names and literal values
+  included.
+  """
+  @spec repeated_verbatim?([Macro.t()]) :: boolean()
+  def repeated_verbatim?(nodes) do
+    stripped = Enum.map(nodes, &strip_meta/1)
+    length(Enum.uniq(stripped)) < length(stripped)
+  end
+
+  defp strip_meta(node) do
+    Macro.prewalk(node, fn
+      {form, meta, args} when is_list(meta) -> {form, [], args}
+      other -> other
+    end)
+  end
+
+  @doc """
+  True if the subtree is an Ecto SQL fragment: `fragment("SQL", args…)`.
+
+  A query that selects and orders by one expression writes the fragment
+  in both clauses. A function cannot return a fragment — the query
+  macros read it at compile time — so sharing it takes a macro.
+  """
+  @spec ecto_fragment?(Macro.t()) :: boolean()
+  def ecto_fragment?({:fragment, _meta, [sql | _args]}), do: sql_text?(sql)
+  def ecto_fragment?(_node), do: false
+
+  defp sql_text?({:__block__, _meta, [sql]}), do: sql_text?(sql)
+  defp sql_text?({:<<>>, _meta, parts}), do: is_list(parts)
+  defp sql_text?(sql), do: is_binary(sql)
 
   defp contains_logic?(node) do
     {_ast, found?} =

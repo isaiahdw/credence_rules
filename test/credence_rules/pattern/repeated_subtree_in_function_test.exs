@@ -237,4 +237,109 @@ defmodule CredenceRules.Pattern.RepeatedSubtreeInFunctionTest do
       assert shifted.message == issue.message
     end
   end
+
+  describe "check/2 — one function called with different arguments" do
+    test "ignores steps that call one helper with different data" do
+      source = ~S"""
+      defmodule Billing do
+        def validate(company) do
+          %{}
+          |> put_error(company["name"] in [nil, ""], "company", "name", "can't be blank")
+          |> put_error(company["city"] in [nil, ""], "company", "city", "can't be blank")
+          |> put_error(company["country"] in [nil, ""], "company", "country", "is required")
+        end
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+
+    test "ignores two clauses of one with that fetch different ids" do
+      source = ~S"""
+      defmodule Outline do
+        def move(data, section_id, parent_id) do
+          with {:ok, section} <- Notebook.fetch_section(data.notebook, section_id, data.clients),
+               {:ok, parent} <- Notebook.fetch_section(data.notebook, parent_id, data.clients) do
+            {section, parent}
+          end
+        end
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+
+    test "flags the same call written twice with the same arguments" do
+      source = ~S"""
+      defmodule Purge do
+        def run(url, address, result) do
+          case result do
+            {:ok, response} ->
+              Tracker.capture("purge failing", url: url, instance: address, extra: response, level: :warn)
+
+            {:error, response} ->
+              Tracker.capture("purge failing", url: url, instance: address, extra: response, level: :warn)
+          end
+        end
+      end
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.meta.occurrences == 2
+    end
+
+    test "flags calls whose arguments hold the repeated logic" do
+      source = ~S"""
+      defmodule Report do
+        def run(podcast) do
+          log("before: #{Podcast.count(podcast, :active)} of #{Repo.count(Person, :all)}")
+          work(podcast)
+          log("after: #{Podcast.count(podcast, :active)} of #{Repo.count(Person, :all)}")
+        end
+      end
+      """
+
+      assert [_ | _] = analyze(source)
+    end
+  end
+
+  describe "check/2 — Ecto fragments and migrations" do
+    test "ignores a fragment written in two clauses of one query" do
+      source = ~S"""
+      defmodule Advisories do
+        def search(query) do
+          query
+          |> select([a], fragment("CASE WHEN ? LIKE 'CVE-%' THEN ? ELSE ? END", a.id, a.id, a.alias, a.rank))
+          |> order_by([a], asc: fragment("CASE WHEN ? LIKE 'CVE-%' THEN ? ELSE ? END", a.id, a.id, a.alias, a.rank))
+        end
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+
+    @columns ~S"""
+        create table(:references) do
+          add :advisory_id, references(:advisories, type: :string, on_delete: :delete_all), null: false
+        end
+
+        create table(:versions) do
+          add :advisory_id, references(:advisories, type: :string, on_delete: :delete_all), null: false
+        end
+    """
+
+    test "does not check a migration module" do
+      source =
+        "defmodule Repo.Migrations.Add do\n  use Ecto.Migration\n\n  def change do\n#{@columns}  end\nend\n"
+
+      assert [] = analyze(source)
+      assert [] = analyze_sourceror(source)
+    end
+
+    test "flags the same statements outside a migration" do
+      source = "defmodule Setup do\n  import Tables\n\n  def change do\n#{@columns}  end\nend\n"
+
+      assert [_ | _] = analyze(source)
+    end
+  end
 end

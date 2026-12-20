@@ -128,11 +128,9 @@ defmodule CredenceRules.Pattern.IospPredicateSideEffects do
   possible moment. Lifting introduces a TOCTOU window that doesn't
   exist in the current shape.
 
-  Compare: a clock predicate (`valid_time?`) is fine to lift — `now`
-  doesn't go backwards, the staleness window is bounded. A liveness
-  predicate is not — `alive?` flips monotonically from true to false
-  exactly once, and you need to know which side of the transition
-  you're on at the moment of decision.
+  `alive?` flips from true to false exactly once, and the predicate
+  needs to know which side of the transition it is on at the moment of
+  decision.
 
   The rule exempts these specific calls (treats them as non-side-
   effects) when scanning a body:
@@ -160,6 +158,27 @@ defmodule CredenceRules.Pattern.IospPredicateSideEffects do
   and `File.lstat/1,2`. `writable_dir?(path)` can only be answered by
   asking, and an answer loaded earlier is stale. These calls do not
   count; `File.read/1`, `File.ls/1` and every write still do.
+
+  ## Clock and in-memory table reads
+
+  Two more reads are the predicate's input, not an effect:
+
+  - The clock: `System.os_time/0,1`, `System.system_time/0,1` and
+    `System.monotonic_time/0,1`. `expired?(entry)` compares a stored
+    deadline with the current time.
+  - An in-memory table lookup: `:ets.lookup/2`, `:ets.lookup_element/3,4`,
+    `:ets.member/2`, `:ets.info/1,2`, `:ets.whereis/1` and
+    `:persistent_term.get/1,2`. `cached?(key)` asks the table, at the
+    cost of a local memory read.
+
+  Every other `System` call (`System.cmd/3`, `System.get_env/1`), every
+  ETS write (`:ets.insert/2`, `:ets.update_counter/3`, `:ets.delete/2`)
+  and every table scan (`:ets.select/2`, `:ets.match/2`,
+  `:ets.tab2list/1`) still counts. So do database reads
+  (`Repo.exists?/1`, `Repo.aggregate/3`) and `GenServer.call/2`, in a
+  public or a private predicate: each is a round trip per call, and the
+  rule cannot see whether a `GenServer.call/2` changes the server's
+  state.
 
   ## Mix tasks and test code
 
@@ -209,6 +228,7 @@ defmodule CredenceRules.Pattern.IospPredicateSideEffects do
     "Inside Mix.Tasks.* modules — orchestration + I/O IS the point. Rule auto-skips the whole module.",
     "Composed liveness with a GenServer.call on the same pid flags the GenServer.call. If intentional, lift to a helper or accept the finding.",
     "File.exists?/dir?/regular?/stat/lstat — read-only filesystem probes, per-call exemption.",
+    "System.os_time/system_time/monotonic_time (clock reads) and :ets.lookup/lookup_element/member/info/whereis, :persistent_term.get (in-memory table lookups) — the predicate's input, per-call exemption. ETS writes and scans still count.",
     "Test code (a `test` directory or `*_test.exs`) is skipped."
   ]
 
@@ -224,6 +244,17 @@ defmodule CredenceRules.Pattern.IospPredicateSideEffects do
   )
 
   @filesystem_probes ~w(exists? dir? regular? stat lstat)a
+
+  @clock_reads ~w(os_time system_time monotonic_time)a
+
+  @table_reads [
+    {:ets, :lookup},
+    {:ets, :lookup_element},
+    {:ets, :member},
+    {:ets, :info},
+    {:ets, :whereis},
+    {:persistent_term, :get}
+  ]
 
   # Bare-atom Erlang modules — checked separately, since they're
   # parsed as raw atoms rather than `__aliases__` nodes.
@@ -242,16 +273,21 @@ defmodule CredenceRules.Pattern.IospPredicateSideEffects do
     else
       ast
       |> IospSideEffects.impure_defs(
-        IospSideEffects.targets(modules, erlang),
+        modules |> IospSideEffects.targets(erlang) |> IospSideEffects.exempt_erlang(@table_reads),
         &predicate?/1,
-        &filesystem_probe?/2
+        &read_only_probe?/2
       )
       |> Enum.map(fn {name, line} -> build_issue(name, line) end)
     end
   end
 
-  defp filesystem_probe?(segments, fun),
-    do: segments in [[:File], [:"Elixir", :File]] and fun in @filesystem_probes
+  defp read_only_probe?(segments, fun) when segments in [[:File], [:"Elixir", :File]],
+    do: fun in @filesystem_probes
+
+  defp read_only_probe?(segments, fun) when segments in [[:System], [:"Elixir", :System]],
+    do: fun in @clock_reads
+
+  defp read_only_probe?(_segments, _fun), do: false
 
   # A def whose name ends in `?` and whose head has a parameter list.
   # A zero-arity predicate written without parentheses is not judged.
