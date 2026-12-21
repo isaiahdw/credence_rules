@@ -39,8 +39,8 @@ defmodule CredenceRules.AtomSource do
     (`level = System.get_env("LOG_LEVEL")`: set once by the operator),
     directly or through `String.trim/1`, `String.downcase/1`,
     `String.upcase/1` or `String.capitalize/1`. The match is a
-    statement earlier in the same block, the condition of the enclosing
-    `if`, or a `for` filter;
+    statement earlier in the same block, the condition of an enclosing
+    `if` or `cond` clause, or a `for` filter;
   - it iterates `String.split/2,3` of such a value, a variable matched
     from a collection above, or a variable matched from a `for` whose
     body is such a value.
@@ -202,7 +202,8 @@ defmodule CredenceRules.AtomSource do
         Enum.reduce(clauses, acc, fn
           {:->, _, [conditions, body]}, acc ->
             acc = visit(conditions, context, acc, match?)
-            visit(body, bound(context, tested_with_in(conditions)), acc, match?)
+            body_context = Enum.reduce(conditions, context, &after_condition(&2, &1))
+            visit(body, body_context, acc, match?)
 
           clause, acc ->
             visit(clause, context, acc, match?)
@@ -243,7 +244,7 @@ defmodule CredenceRules.AtomSource do
   defp descend({:if, _, [condition, blocks]}, context, acc, match?) when is_list(blocks) do
     acc = visit(condition, context, acc, match?)
     then_block = AstKeyword.get(blocks, :do)
-    then_context = context |> after_match(condition) |> bound(tested_with_in(condition))
+    then_context = after_condition(context, condition)
     acc = visit(then_block, then_context, acc, match?)
     visit(AstKeyword.get(blocks, :else), context, acc, match?)
   end
@@ -419,6 +420,19 @@ defmodule CredenceRules.AtomSource do
 
   defp after_with_clause(context, {:=, _, _} = match), do: after_match(context, match)
   defp after_with_clause(context, _clause), do: context
+
+  # The context after an `if` or `cond` condition.
+  defp after_condition(context, {:__block__, _, statements}) when is_list(statements) do
+    Enum.reduce(statements, context, &after_condition(&2, &1))
+  end
+
+  defp after_condition(context, {op, _, [lhs, rhs]}) when op in [:and, :&&] do
+    context |> after_condition(lhs) |> after_condition(rhs)
+  end
+
+  defp after_condition(context, condition) do
+    context |> after_match(condition) |> bound(tested_with_in(condition))
+  end
 
   # The context after `pattern = value`.
   defp after_match(context, {:=, _, [{name, _, var_context}, value]})

@@ -230,5 +230,27 @@ defmodule CredenceRules.AtomSourceTest do
       refute :name in after_atom.rebound
       assert :name in after_atom.bounded
     end
+
+    test "marks rebound and drops bounded when a cond condition reassigns a variable" do
+      source = ~S"""
+      defp f(name, params) when name in @allowed do
+        cond do
+          name = params["type"] -> mint(name)
+          is_binary(name) -> mint(name)
+          name = Atom.to_string(params.atom) -> mint(name)
+        end
+      end
+      """
+
+      assert [after_rebind, after_guard, after_atom] = contexts(source)
+      assert :name in after_rebind.rebound
+      refute :name in after_rebind.bounded
+
+      refute :name in after_guard.rebound
+      assert :name in after_guard.bounded
+
+      refute :name in after_atom.rebound
+      assert :name in after_atom.bounded
+    end
   end
 end

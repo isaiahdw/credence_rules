@@ -388,8 +388,8 @@ defmodule CredenceRules.CrossFile.StringToAtomUnsafe do
   end
 
   defp collect_defp_usage({:|>, _, [lhs, {fun, _, args}]}, state)
-       when is_atom(fun) and is_list(args) do
-    all_args = [lhs | args]
+       when is_atom(fun) and (is_list(args) or is_nil(args)) do
+    all_args = [lhs | args || []]
     {all_args, record_call(state, fun, all_args)}
   end
 
@@ -489,8 +489,9 @@ defmodule CredenceRules.CrossFile.StringToAtomUnsafe do
   defp disqualify_capture_calls(ast, state) do
     {_ast, updated} =
       Macro.prewalk(ast, state, fn
-        {:|>, _, [lhs, {fun, _, args}]}, acc when is_atom(fun) and is_list(args) ->
-          {[lhs | args], disqualify(acc, {fun, length(args) + 1})}
+        {:|>, _, [lhs, {fun, _, args}]}, acc when is_atom(fun) and (is_list(args) or is_nil(args)) ->
+          all_args = [lhs | args || []]
+          {all_args, disqualify(acc, {fun, length(all_args)})}
 
         {fun, _, args} = node, acc when is_atom(fun) and is_list(args) ->
           {node, disqualify(acc, {fun, length(args)})}

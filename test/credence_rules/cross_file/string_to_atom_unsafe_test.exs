@@ -721,5 +721,56 @@ defmodule CredenceRules.CrossFile.StringToAtomUnsafeTest do
 
       assert Enum.map(issues, & &1.meta.line) == [2, 3]
     end
+
+    test "flags parameters rebound in a cond condition while keeping non-rebinding cond checks safe" do
+      source = ~S"""
+      defmodule CondRebind do
+        @allowed ~w(a b)
+
+        def run(atom, params), do: {helper(Atom.to_string(atom), params), guarded("a", params)}
+
+        defp helper(name, params) do
+          cond do
+            name = params["type"] -> String.to_atom(name)
+            is_binary(name) -> String.to_atom(name)
+            true -> nil
+          end
+        end
+
+        defp guarded(name, params) when name in @allowed do
+          cond do
+            name = params["type"] -> String.to_atom(name)
+            is_binary(name) -> String.to_atom(name)
+            true -> nil
+          end
+        end
+      end
+      """
+
+      issues = StringToAtomUnsafe.check([{"lib/cond_rebind.ex", Sourceror.parse_string!(source)}], [])
+      assert Enum.map(issues, & &1.meta.line) == [8, 16]
+    end
+
+    test "counts parenless pipes into private helpers as calls and disqualifying captures" do
+      source = ~S"""
+      defmodule ParenlessPipe do
+        def direct(atom, raw) do
+          Atom.to_string(atom) |> helper
+          raw |> helper
+        end
+
+        def captured(atom, list) do
+          Atom.to_string(atom) |> helper_cap()
+          Enum.map(list, &(&1 |> helper_cap))
+        end
+
+        defp helper(name), do: String.to_atom(name)
+        defp helper_cap(name), do: String.to_atom(name)
+      end
+      """
+
+      issues = StringToAtomUnsafe.check([{"lib/parenless_pipe.ex", Sourceror.parse_string!(source)}], [])
+      assert Enum.map(issues, & &1.meta.line) == [12, 13]
+    end
   end
 end

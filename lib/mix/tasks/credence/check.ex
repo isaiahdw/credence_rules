@@ -1,4 +1,4 @@
-# credence-file:option_branched_function — this
+# credence-file:option_branched_function,repeated_case_arm_body,repeated_subtree_in_module — this
 #   Mix task is CLI glue; flag parsing, value-fallback resolution and message
 #   builders repeat across small helpers by nature, so extracting further only
 #   relocates code without aiding readers
