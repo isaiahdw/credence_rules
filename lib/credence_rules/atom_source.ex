@@ -9,9 +9,13 @@ defmodule CredenceRules.AtomSource do
 
   - `:function` — the kind of the enclosing definition (`:def`, `:defp`,
     `:defmacro`, `:defmacrop`), or `nil` outside one.
+  - `:function_key` — `{name, arity}` of the enclosing definition, or
+    `nil` outside one.
   - `:compile_time?` — the node sits in a module body outside any
     definition, or inside `unquote/1`: it runs when the module compiles.
   - `:params` — the variables bound in the head of that definition.
+  - `:rebound` — the variables reassigned or shadowed to an unbounded
+    value in the current scope.
   - `:bounded` — the variables in scope whose value is drawn from a
     fixed set (see below).
   - `:collections` — the variables in scope that hold a list of such
@@ -47,7 +51,9 @@ defmodule CredenceRules.AtomSource do
   @typedoc "What the code around a site says about the value."
   @type context :: %{
           function: :def | :defp | :defmacro | :defmacrop | nil,
+          function_key: {atom(), non_neg_integer()} | nil,
           params: MapSet.t(atom()),
+          rebound: MapSet.t(atom()),
           bounded: MapSet.t(atom()),
           collections: MapSet.t(atom()),
           assigned_to: atom() | nil,
@@ -73,7 +79,9 @@ defmodule CredenceRules.AtomSource do
   def sites(ast, match?) when is_function(match?, 1) do
     context = %{
       function: nil,
+      function_key: nil,
       params: MapSet.new(),
+      rebound: MapSet.new(),
       bounded: MapSet.new(),
       collections: MapSet.new(),
       assigned_to: nil,
@@ -160,6 +168,16 @@ defmodule CredenceRules.AtomSource do
     descend(node, %{context | assigned_to: nil}, acc, match?)
   end
 
+  defp head_key({name, _, args}) when is_atom(name) and is_list(args), do: {name, length(args)}
+  defp head_key({name, _, _}) when is_atom(name), do: {name, 0}
+  defp head_key(_), do: nil
+
+  defp head_params({_name, _, args}) when is_list(args) do
+    args |> Enum.flat_map(&pattern_vars/1) |> MapSet.new()
+  end
+
+  defp head_params(_head), do: MapSet.new()
+
   defp descend({kind, _, [head, blocks]}, context, acc, match?)
        when kind in @definitions and is_list(blocks) do
     {head, guards} = split_guard(head)
@@ -167,7 +185,9 @@ defmodule CredenceRules.AtomSource do
     context = %{
       context
       | function: kind,
-        params: head |> variables() |> MapSet.new(),
+        function_key: head_key(head),
+        params: head_params(head),
+        rebound: MapSet.new(),
         bounded: tested_with_in(guards),
         collections: MapSet.new(),
         compile_time?: false
@@ -176,9 +196,48 @@ defmodule CredenceRules.AtomSource do
     visit(blocks, context, acc, match?)
   end
 
+  defp descend({:cond, _, [blocks]}, context, acc, match?) when is_list(blocks) do
+    case AstKeyword.get(blocks, :do) do
+      clauses when is_list(clauses) ->
+        Enum.reduce(clauses, acc, fn
+          {:->, _, [conditions, body]}, acc ->
+            acc = visit(conditions, context, acc, match?)
+            visit(body, bound(context, tested_with_in(conditions)), acc, match?)
+
+          clause, acc ->
+            visit(clause, context, acc, match?)
+        end)
+
+      other ->
+        visit(other, context, acc, match?)
+    end
+  end
+
+  defp descend({:with, _, [_ | _] = args}, context, acc, match?) do
+    case List.pop_at(args, -1) do
+      {blocks, clauses} when is_list(blocks) ->
+        {acc, with_context} =
+          Enum.reduce(clauses, {acc, context}, fn clause, {acc, ctx} ->
+            {visit(clause, ctx, acc, match?), after_with_clause(ctx, clause)}
+          end)
+
+        acc = visit(AstKeyword.get(blocks, :do), with_context, acc, match?)
+        visit(AstKeyword.get(blocks, :else), context, acc, match?)
+
+      _ ->
+        visit(args, context, acc, match?)
+    end
+  end
+
   defp descend({:->, _, [patterns, body]}, context, acc, match?) do
     acc = visit(patterns, context, acc, match?)
-    visit(body, bound(context, tested_with_in(patterns)), acc, match?)
+
+    body_context =
+      context
+      |> rebind(pattern_vars(patterns))
+      |> bound(tested_with_in(clause_guards(patterns)))
+
+    visit(body, body_context, acc, match?)
   end
 
   defp descend({:if, _, [condition, blocks]}, context, acc, match?) when is_list(blocks) do
@@ -233,8 +292,20 @@ defmodule CredenceRules.AtomSource do
   defp descend({:unquote, _, args}, context, acc, match?) when is_list(args),
     do: visit(args, %{context | compile_time?: true}, acc, match?)
 
-  defp descend({:defmodule, _, [_alias, blocks]}, context, acc, match?) when is_list(blocks),
-    do: visit(blocks, %{context | function: nil, compile_time?: true}, acc, match?)
+  defp descend({:defmodule, _, [_alias, blocks]}, context, acc, match?) when is_list(blocks) do
+    module_context = %{
+      context
+      | function: nil,
+        function_key: nil,
+        params: MapSet.new(),
+        rebound: MapSet.new(),
+        bounded: MapSet.new(),
+        collections: MapSet.new(),
+        compile_time?: true
+    }
+
+    visit(blocks, module_context, acc, match?)
+  end
 
   defp descend({form, _, args}, context, acc, match?) when is_list(args) do
     acc = if is_tuple(form), do: visit(form, context, acc, match?), else: acc
@@ -255,8 +326,15 @@ defmodule CredenceRules.AtomSource do
   # iterate the collection.
   defp visit_iterator({:fn, _, clauses}, context, acc, match?) do
     Enum.reduce(clauses, acc, fn
-      {:->, _, [patterns, _body]} = clause, acc ->
-        visit(clause, bound(context, variables(patterns)), acc, match?)
+      {:->, _, [patterns, body]}, acc ->
+        acc = visit(patterns, context, acc, match?)
+
+        body_context =
+          context
+          |> bound(pattern_vars(patterns))
+          |> bound(tested_with_in(clause_guards(patterns)))
+
+        visit(body, body_context, acc, match?)
 
       clause, acc ->
         visit(clause, context, acc, match?)
@@ -265,10 +343,32 @@ defmodule CredenceRules.AtomSource do
 
   defp visit_iterator(arg, context, acc, match?), do: visit(arg, context, acc, match?)
 
-  defp bound(context, names), do: %{context | bounded: Enum.into(names, context.bounded)}
+  defp bound(context, names) do
+    %{
+      context
+      | bounded: Enum.into(names, context.bounded),
+        rebound: Enum.reduce(names, context.rebound, &MapSet.delete(&2, &1))
+    }
+  end
+
+  defp rebind(context, names) do
+    %{
+      context
+      | bounded: Enum.reduce(names, context.bounded, &MapSet.delete(&2, &1)),
+        collections: Enum.reduce(names, context.collections, &MapSet.delete(&2, &1)),
+        rebound: Enum.into(names, context.rebound)
+    }
+  end
 
   defp split_guard({:when, _, [head, guards]}), do: {head, guards}
   defp split_guard(head), do: {head, nil}
+
+  defp clause_guards(patterns) when is_list(patterns) do
+    for {:when, _, [_ | _] = args} <- patterns, do: List.last(args)
+  end
+
+  defp clause_guards({:when, _, [_ | _] = args}), do: List.last(args)
+  defp clause_guards(_patterns), do: nil
 
   # The variables on the left of an `in` test. `x not in list` parses as
   # `not (x in list)`, which bounds nothing.
@@ -290,26 +390,63 @@ defmodule CredenceRules.AtomSource do
 
   # The context after a `for` clause: an `x <- collection` generator,
   # an `x = value` match or an `x in list` filter.
-  defp after_clause(context, {:<-, _, [pattern, source]}),
-    do: if(bounded_collection?(source, context), do: bound(context, variables(pattern)), else: context)
+  defp after_clause(context, {:<-, _, [pattern, source]}) do
+    vars = pattern_vars(pattern)
+
+    if bounded_collection?(source, context),
+      do: bound(context, vars),
+      else: rebind(context, vars)
+  end
+
+  defp after_clause(context, {:<<>>, _, [{:<-, _, [pattern, _source]}]}),
+    do: rebind(context, pattern_vars(pattern))
 
   defp after_clause(context, {:=, _, _} = match), do: after_match(context, match)
   defp after_clause(context, filter) when is_tuple(filter), do: bound(context, tested_with_in(filter))
   defp after_clause(context, _options), do: context
 
+  # The context after a `with` clause: `pattern <- expr` or `pattern = expr`.
+  defp after_with_clause(context, {:<-, _, [pattern, expr]}) do
+    vars = pattern_vars(pattern)
+
+    context =
+      if bounded_value?(expr, context) or drawn_from_collection?(expr, context),
+        do: bound(context, vars),
+        else: rebind(context, vars)
+
+    bound(context, tested_with_in(clause_guards(pattern)))
+  end
+
+  defp after_with_clause(context, {:=, _, _} = match), do: after_match(context, match)
+  defp after_with_clause(context, _clause), do: context
+
   # The context after `pattern = value`.
   defp after_match(context, {:=, _, [{name, _, var_context}, value]})
-       when is_atom(name) and is_atom(var_context) do
+       when is_atom(name) and is_atom(var_context) and name != :_ do
     cond do
-      bounded_value?(value, context) -> bound(context, [name])
-      bounded_collection?(value, context) -> %{context | collections: MapSet.put(context.collections, name)}
-      drawn_from_collection?(value, context) -> bound(context, [name])
-      true -> context
+      bounded_value?(value, context) ->
+        bound(context, [name])
+
+      bounded_collection?(value, context) ->
+        context
+        |> rebind([name])
+        |> Map.update!(:collections, &MapSet.put(&1, name))
+
+      drawn_from_collection?(value, context) ->
+        bound(context, [name])
+
+      true ->
+        rebind(context, [name])
     end
   end
 
-  defp after_match(context, {:=, _, [pattern, value]}),
-    do: if(drawn_from_collection?(value, context), do: bound(context, variables(pattern)), else: context)
+  defp after_match(context, {:=, _, [pattern, value]}) do
+    vars = pattern_vars(pattern)
+
+    if drawn_from_collection?(value, context) or bounded_value?(value, context),
+      do: bound(context, vars),
+      else: rebind(context, vars)
+  end
 
   defp after_match(context, _statement), do: context
 
@@ -349,11 +486,27 @@ defmodule CredenceRules.AtomSource do
   defp fixed_collection?({:..//, _, [first, last, step]}), do: Enum.all?([first, last, step], &is_integer/1)
   defp fixed_collection?(_source), do: false
 
-  defp variables(ast) do
+  defp pattern_vars(ast) do
     {_ast, names} =
       Macro.prewalk(ast, [], fn
-        {name, _, context} = node, acc when is_atom(name) and is_atom(context) -> {node, [name | acc]}
-        node, acc -> {node, acc}
+        {:^, _, _}, acc ->
+          {[], acc}
+
+        {:when, _, [_ | _] = args}, acc ->
+          {Enum.slice(args, 0..-2//1), acc}
+
+        {:\\, _, [param, _default]}, acc ->
+          {param, acc}
+
+        {:"::", _, [left, _spec]}, acc ->
+          {left, acc}
+
+        {name, _, context} = node, acc
+        when is_atom(name) and is_atom(context) and name != :_ ->
+          {node, [name | acc]}
+
+        node, acc ->
+          {node, acc}
       end)
 
     names

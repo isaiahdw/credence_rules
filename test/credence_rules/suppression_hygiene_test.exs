@@ -143,7 +143,7 @@ defmodule CredenceRules.SuppressionHygieneTest do
       reported = source |> Analyser.analyse_source() |> rules()
 
       refute Enum.any?(reported, fn {rule, _line} ->
-               rule in [:credence_suppression_unused, :string_to_atom_unsafe]
+               rule in [:credence_suppression_unused, :binary_to_term_without_safe]
              end)
     end
   end

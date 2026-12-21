@@ -382,5 +382,344 @@ defmodule CredenceRules.CrossFile.StringToAtomUnsafeTest do
 
       assert [_] = analyze(source)
     end
+
+    test "does not leak defp Atom.to_string/1 parameter exemption across different defps" do
+      source = ~S"""
+      defmodule Matcher do
+        def run(atom, untrusted) do
+          {safe_helper(Atom.to_string(atom)), unsafe_helper(untrusted)}
+        end
+
+        defp safe_helper(name), do: String.to_atom(name)
+        defp unsafe_helper(name), do: String.to_atom(name)
+      end
+      """
+
+      ast = Sourceror.parse_string!(source)
+      assert [%{meta: %{line: 7}}] = StringToAtomUnsafe.check([{"lib/matcher.ex", ast}], [])
+    end
+
+    test "flags defp when a piped caller or local capture can pass untrusted input" do
+      piped = ~S"""
+      defmodule Piped do
+        def run(atom, untrusted) do
+          {helper(Atom.to_string(atom)), untrusted |> helper()}
+        end
+
+        defp helper(name), do: String.to_atom(name)
+      end
+      """
+
+      captured = ~S"""
+      defmodule Captured do
+        def run(atom, list) do
+          {helper(Atom.to_string(atom)), Enum.map(list, &helper/1)}
+        end
+
+        defp helper(name), do: String.to_atom(name)
+      end
+      """
+
+      assert [_] = StringToAtomUnsafe.check([{"lib/piped.ex", Sourceror.parse_string!(piped)}], [])
+      assert [_] = StringToAtomUnsafe.check([{"lib/captured.ex", Sourceror.parse_string!(captured)}], [])
+    end
+
+    test "flags call to function whose rescue clause returns a non-literal" do
+      source = ~S"""
+      defmodule Fallback do
+        def name(:a), do: "a"
+
+        def name(raw) do
+          "ok"
+        rescue
+          _ -> raw
+        end
+
+        def convert(x), do: String.to_atom(name(x))
+      end
+      """
+
+      ast = Sourceror.parse_string!(source)
+      assert [%{meta: %{line: 10}}] = StringToAtomUnsafe.check([{"lib/fallback.ex", ast}], [])
+    end
+
+    test "reports nested defmodule unsafe calls once without leaking outer defp exemptions" do
+      source = ~S"""
+      defmodule Outer do
+        def run(atom), do: helper(Atom.to_string(atom))
+        defp helper(name), do: String.to_atom(name)
+
+        defmodule Inner do
+          def run(raw), do: helper(raw)
+          defp helper(name), do: String.to_atom(name)
+        end
+      end
+      """
+
+      ast = Sourceror.parse_string!(source)
+      assert [%{meta: %{line: 7}}] = StringToAtomUnsafe.check([{"lib/outer.ex", ast}], [])
+    end
+
+    test "handles default arguments on defp across callable arities (inline and bodyless heads)" do
+      inline_unsafe = ~S"""
+      defmodule InlineDefault do
+        def run(atom, raw), do: {helper(Atom.to_string(atom), "y"), helper(raw)}
+        defp helper(name, _opt \\ "x"), do: String.to_atom(name)
+      end
+      """
+
+      bodyless_unsafe = ~S"""
+      defmodule BodylessDefault do
+        def run(atom, raw), do: {helper(Atom.to_string(atom), "y"), helper(raw)}
+        defp helper(name, opt \\ "x")
+        defp helper(name, _opt), do: String.to_atom(name)
+      end
+      """
+
+      omitted_default_unsafe = ~S"""
+      defmodule OmittedDefault do
+        def run(atom), do: {helper(Atom.to_string(atom)), helper()}
+        defp helper(name \\ get_raw()), do: String.to_atom(name)
+      end
+      """
+
+      safe_default = ~S"""
+      defmodule SafeDefault do
+        def run(a, b), do: {helper(Atom.to_string(a)), helper(Atom.to_string(b), :other)}
+        defp helper(name, _opt \\ :default), do: String.to_atom(name)
+      end
+      """
+
+      assert [_] =
+               StringToAtomUnsafe.check(
+                 [{"lib/inline_default.ex", Sourceror.parse_string!(inline_unsafe)}],
+                 []
+               )
+
+      assert [_] =
+               StringToAtomUnsafe.check(
+                 [{"lib/bodyless_default.ex", Sourceror.parse_string!(bodyless_unsafe)}],
+                 []
+               )
+
+      assert [_] =
+               StringToAtomUnsafe.check(
+                 [{"lib/omitted_default.ex", Sourceror.parse_string!(omitted_default_unsafe)}],
+                 []
+               )
+
+      assert [] ==
+               StringToAtomUnsafe.check(
+                 [{"lib/safe_default.ex", Sourceror.parse_string!(safe_default)}],
+                 []
+               )
+    end
+
+    test "flags multi-clause defp when a parameter name is bound at an unsafe index in another clause" do
+      source = ~S"""
+      defmodule MultiClause do
+        def run(atom, raw), do: helper(Atom.to_string(atom), raw)
+
+        defp helper(name, _), do: String.to_atom(name)
+        defp helper(_, name), do: String.to_atom(name)
+      end
+      """
+
+      ast = Sourceror.parse_string!(source)
+      assert [_, _] = StringToAtomUnsafe.check([{"lib/multi_clause.ex", ast}], [])
+    end
+
+    test "flags defp called via short-form capture, apply, or inside a macro body" do
+      short_capture = ~S"""
+      defmodule ShortCapture do
+        def run(atom, list), do: {helper(Atom.to_string(atom)), Enum.map(list, &helper(&1))}
+        defp helper(name), do: String.to_atom(name)
+      end
+      """
+
+      piped_capture = ~S"""
+      defmodule PipedCapture do
+        def run(atom, list), do: {helper(Atom.to_string(atom)), Enum.map(list, &(&1 |> helper()))}
+        defp helper(name), do: String.to_atom(name)
+      end
+      """
+
+      kernel_apply = ~S"""
+      defmodule KernelApply do
+        def run(atom, raw), do: {helper(Atom.to_string(atom)), Kernel.apply(__MODULE__, :helper, [raw])}
+        defp helper(name), do: String.to_atom(name)
+      end
+      """
+
+      bare_apply = ~S"""
+      defmodule BareApply do
+        def run(atom, raw), do: {helper(Atom.to_string(atom)), apply(:helper, [raw])}
+        defp helper(name), do: String.to_atom(name)
+      end
+      """
+
+      macro_caller = ~S"""
+      defmodule MacroCaller do
+        def run(atom), do: helper(Atom.to_string(atom))
+
+        defmacro helper(raw) do
+          quote do: helper(unquote(raw))
+        end
+
+        defp helper(name), do: String.to_atom(name)
+      end
+      """
+
+      for {path, src} <- [
+            {"lib/short_capture.ex", short_capture},
+            {"lib/piped_capture.ex", piped_capture},
+            {"lib/kernel_apply.ex", kernel_apply},
+            {"lib/bare_apply.ex", bare_apply},
+            {"lib/macro_caller.ex", macro_caller}
+          ] do
+        assert [_] = StringToAtomUnsafe.check([{path, Sourceror.parse_string!(src)}], [])
+      end
+    end
+
+    test "flags rebound or shadowed defp parameters and preserves pinned or safe rebindings" do
+      rebound = ~S"""
+      defmodule Rebound do
+        def run(atom, raw) do
+          {
+            reassigned(Atom.to_string(atom), raw),
+            destructured(Atom.to_string(atom), raw),
+            in_case(Atom.to_string(atom), raw),
+            in_with(Atom.to_string(atom), raw),
+            interpolated(Atom.to_string(atom), raw)
+          }
+        end
+
+        defp reassigned(name, raw) do
+          name = raw
+          String.to_atom(name)
+        end
+
+        defp destructured(name, raw) do
+          {name, _} = raw
+          String.to_atom(name)
+        end
+
+        defp in_case(name, raw) do
+          case raw do
+            name -> String.to_atom(name)
+          end
+        end
+
+        defp in_with(name, raw) do
+          with {:ok, name} <- parse(raw), do: String.to_atom(name)
+        end
+
+        defp interpolated(name, raw) do
+          name = raw
+          String.to_atom("prefix_#{name}")
+        end
+      end
+      """
+
+      safe = ~S"""
+      defmodule SafePinAndCond do
+        def run(atom, other) do
+          {pinned(Atom.to_string(atom), other), rebound_safe(Atom.to_string(atom), other),
+           in_cond(Atom.to_string(atom))}
+        end
+
+        defp pinned(name, other) do
+          ^name = other
+          String.to_atom(name)
+        end
+
+        defp rebound_safe(name, other) do
+          name = Atom.to_string(other)
+          String.to_atom(name)
+        end
+
+        defp in_cond(name) do
+          cond do
+            is_binary(name) -> String.to_atom(name)
+          end
+        end
+      end
+      """
+
+      rebound_issues = StringToAtomUnsafe.check([{"lib/rebound.ex", Sourceror.parse_string!(rebound)}], [])
+      assert Enum.map(rebound_issues, & &1.meta.line) == [14, 19, 24, 29, 34]
+
+      assert [] == StringToAtomUnsafe.check([{"lib/safe_pin.ex", Sourceror.parse_string!(safe)}], [])
+    end
+
+    test "does not let test-file stubs exempt production calls to literal-returning functions" do
+      controller = ~S"""
+      defmodule MyApp.Controller do
+        def render(issue), do: String.to_atom(MyApp.NewsIssue.layout(issue))
+      end
+      """
+
+      stub = ~S"""
+      defmodule MyApp.NewsIssue do
+        def layout(_issue), do: "v1"
+      end
+      """
+
+      exunit_stub = ~S"""
+      defmodule MyApp.NewsIssue do
+        use ExUnit.Case
+        def layout(_issue), do: "v1"
+      end
+      """
+
+      assert [%{meta: %{path: "lib/controller.ex"}}] =
+               StringToAtomUnsafe.check(
+                 [
+                   {"lib/controller.ex", Sourceror.parse_string!(controller)},
+                   {"test/support/news_issue_stub.ex", Sourceror.parse_string!(stub)}
+                 ],
+                 []
+               )
+
+      assert [%{meta: %{path: "lib/controller.ex"}}] =
+               StringToAtomUnsafe.check(
+                 [
+                   {"lib/controller.ex", Sourceror.parse_string!(controller)},
+                   {"lib/news_issue_stub.ex", Sourceror.parse_string!(exunit_stub)}
+                 ],
+                 []
+               )
+    end
+
+    test "enforces def vs defp visibility on remote calls to literal-returning functions" do
+      caller = ~S"""
+      defmodule Caller do
+        def remote_private(x), do: String.to_atom(OtherMod.layout(x))
+        def piped_private(x), do: String.to_atom(x |> OtherMod.layout())
+        def remote_public(x), do: String.to_atom(OtherMod.public_layout(x))
+        def local_private(x), do: String.to_atom(local_layout(x))
+
+        defp local_layout(_), do: "v1"
+      end
+      """
+
+      other = ~S"""
+      defmodule OtherMod do
+        def public_layout(_), do: "v1"
+        defp layout(_), do: "v1"
+      end
+      """
+
+      issues =
+        StringToAtomUnsafe.check(
+          [
+            {"lib/caller.ex", Sourceror.parse_string!(caller)},
+            {"lib/other_mod.ex", Sourceror.parse_string!(other)}
+          ],
+          []
+        )
+
+      assert Enum.map(issues, & &1.meta.line) == [2, 3]
+    end
   end
 end

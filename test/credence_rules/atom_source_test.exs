@@ -138,4 +138,97 @@ defmodule CredenceRules.AtomSourceTest do
                contexts("node = mint(name)\nother = wrap(mint(name))")
     end
   end
+
+  describe "sites/2 — rebinding and shadowing" do
+    test "marks rebound and clears bounded on reassignment and destructuring" do
+      source = ~S"""
+      defp f(name, raw) when name in @allowed do
+        mint(name)
+        name = raw
+        mint(name)
+        {other, _} = raw
+        mint(other)
+      end
+      """
+
+      assert [first, second, third] = contexts(source)
+      assert :name in first.bounded
+      assert MapSet.size(first.rebound) == 0
+
+      refute :name in second.bounded
+      assert :name in second.rebound
+
+      assert :other in third.rebound
+    end
+
+    test "marks rebound when shadowed in case, fn, for, and with <- clauses" do
+      source = ~S"""
+      defp f(name, raw) when name in @allowed do
+        case raw do
+          name -> mint(name)
+        end
+
+        Enum.map(raw, fn name -> mint(name) end)
+
+        for name <- raw, do: mint(name)
+
+        with {:ok, name} <- parse(raw) do
+          mint(name)
+        else
+          _ -> mint(name)
+        end
+      end
+      """
+
+      assert [in_case, in_fn, in_for, in_with_do, in_with_else] = contexts(source)
+
+      for ctx <- [in_case, in_fn, in_for, in_with_do] do
+        refute :name in ctx.bounded
+        assert :name in ctx.rebound
+      end
+
+      assert :name in in_with_else.bounded
+      refute :name in in_with_else.rebound
+    end
+
+    test "leaves rebound empty for pinned matches, cond conditions, and Enum over fixed collections" do
+      source = ~S"""
+      defp f(name, other) when name in @allowed do
+        ^name = other
+        mint(name)
+
+        cond do
+          is_binary(name) -> mint(name)
+        end
+
+        Enum.map(@allowed, fn name -> mint(name) end)
+      end
+      """
+
+      assert [after_pin, in_cond, in_enum] = contexts(source)
+
+      for ctx <- [after_pin, in_cond, in_enum] do
+        assert :name in ctx.bounded
+        refute :name in ctx.rebound
+      end
+    end
+
+    test "clears rebound and restores bounded when reassigned to Atom.to_string/1" do
+      source = ~S"""
+      defp f(name, raw, atom) do
+        name = raw
+        mint(name)
+        name = Atom.to_string(atom)
+        mint(name)
+      end
+      """
+
+      assert [after_raw, after_atom] = contexts(source)
+      assert :name in after_raw.rebound
+      refute :name in after_raw.bounded
+
+      refute :name in after_atom.rebound
+      assert :name in after_atom.bounded
+    end
+  end
 end

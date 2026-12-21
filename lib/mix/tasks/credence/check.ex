@@ -923,12 +923,6 @@ defmodule Mix.Tasks.Credence.Check do
   # corpus the cross-file rules see — log a warning per drop so a
   # reviewer notices that cross-file analysis ran on an incomplete
   # corpus rather than getting silent zero findings.
-  # Parse each file's AST for the cross-file phase. Sourceror is used
-  # for parity with the per-file phase (Credence.Pattern.analyze also
-  # uses Sourceror). Files we can't read or parse are dropped from the
-  # corpus the cross-file rules see — log a warning per drop so a
-  # reviewer notices that cross-file analysis ran on an incomplete
-  # corpus rather than getting silent zero findings.
   defp parse_files_for_cross_file(files) do
     Enum.flat_map(files, fn path ->
       with {:ok, source} <- File.read(path),
