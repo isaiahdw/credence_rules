@@ -98,12 +98,15 @@ defmodule CredenceRules.Pattern.TruthyGuardNonBoolean do
   - `when not flag` — `not` raises on a non-boolean instead of
     skipping the clause
   - `when value === true` — explicit boolean compare
+  - `when is_boolean(x) and x` (or `Kernel.is_boolean(x) and x`) —
+    an earlier `is_boolean/1` in the same `and` chain proves the
+    expression is a boolean
   """
 
   use CredenceRules.Rule
 
   @severity :high
-  @confidence :high
+  @confidence :medium
 
   @hint """
   Guards require `true` (literally), not truthy. Two fixes:
@@ -132,7 +135,8 @@ defmodule CredenceRules.Pattern.TruthyGuardNonBoolean do
     "Any call in the guard other than `Map.get` / `Keyword.get` — `is_*` predicates, project `defguard`s, `match?/2` — returns a boolean. Auto-skipped.",
     "Guards using comparison operators (`>`, `<`, `==`, `===`, `!=`, `!==`, `>=`, `<=`) or `in` — return boolean. Auto-skipped.",
     "A variable, field or key named with a trailing `?` (`when entry.done?`) holds a boolean by convention. Auto-skipped.",
-    "A field typed `boolean()` read as `when state.flag` is correct as written; the rule cannot see the type."
+    "An expression already proven boolean via `is_boolean/1` (or `Kernel.is_boolean/1`) earlier in the same `and` chain (`when is_boolean(x) and x`). Auto-skipped.",
+    "A field typed `boolean()` read as `when state.flag` is correct as written; the rule cannot see the type, so confidence is `:medium`."
   ]
 
   @impl true
@@ -163,28 +167,44 @@ defmodule CredenceRules.Pattern.TruthyGuardNonBoolean do
 
   # Returns the first value read tested for truth, or nil if the
   # guard has none.
-  defp non_boolean_problem({op, _, [left, right]}) when op in [:when, :and, :or],
-    do: non_boolean_problem(left) || non_boolean_problem(right)
+  defp non_boolean_problem(ast, proven \\ MapSet.new())
 
-  defp non_boolean_problem({name, _, ctx} = variable) when is_atom(name) and is_atom(ctx),
-    do: unless_predicate(name, variable)
-
-  defp non_boolean_problem({{:., _, [Access, :get]}, _, [_container, key]} = access),
-    do: unless_predicate(key, access)
-
-  defp non_boolean_problem(
-         {{:., _, [{:__aliases__, _, [module]}, :get]}, _, [_container, key | _] = args} = call
-       )
-       when module in [:Map, :Keyword] and length(args) in [2, 3],
-       do: unless_predicate(key, call)
-
-  # `state.flag`: a field read has no parentheses and no arguments.
-  defp non_boolean_problem({{:., _, [subject, field]}, meta, []} = read) when is_atom(field) do
-    if Keyword.get(meta, :no_parens) == true and not match?({:__aliases__, _, _}, subject),
-      do: unless_predicate(field, read)
+  defp non_boolean_problem({:and, _, [left, right]}, proven) do
+    non_boolean_problem(left, proven) ||
+      non_boolean_problem(right, MapSet.union(proven, proven_booleans(left)))
   end
 
-  defp non_boolean_problem(_), do: nil
+  defp non_boolean_problem({op, _, [left, right]}, proven) when op in [:when, :or],
+    do: non_boolean_problem(left, proven) || non_boolean_problem(right, proven)
+
+  defp non_boolean_problem({name, _, ctx} = variable, proven) when is_atom(name) and is_atom(ctx),
+    do: unless_predicate_or_proven(name, variable, proven)
+
+  defp non_boolean_problem({{:., _, [Access, :get]}, _, [_container, key]} = access, proven),
+    do: unless_predicate_or_proven(key, access, proven)
+
+  defp non_boolean_problem(
+         {{:., _, [{:__aliases__, _, [module]}, :get]}, _, [_container, key | _] = args} = call,
+         proven
+       )
+       when module in [:Map, :Keyword] and length(args) in [2, 3],
+       do: unless_predicate_or_proven(key, call, proven)
+
+  # `state.flag`: a field read has no parentheses and no arguments.
+  defp non_boolean_problem({{:., _, [subject, field]}, meta, []} = read, proven) when is_atom(field) do
+    if Keyword.get(meta, :no_parens) == true and not match?({:__aliases__, _, _}, subject),
+      do: unless_predicate_or_proven(field, read, proven)
+  end
+
+  defp non_boolean_problem(_, _proven), do: nil
+
+  defp unless_predicate_or_proven(name, read, proven) do
+    if MapSet.member?(proven, normalize_ast(read)) do
+      nil
+    else
+      unless_predicate(name, read)
+    end
+  end
 
   # `read`, or nil when it is named with a trailing `?`.
   defp unless_predicate(name, read) when is_atom(name) do
@@ -192,6 +212,24 @@ defmodule CredenceRules.Pattern.TruthyGuardNonBoolean do
   end
 
   defp unless_predicate(_name, read), do: read
+
+  defp proven_booleans({:and, _, [left, right]}),
+    do: MapSet.union(proven_booleans(left), proven_booleans(right))
+
+  defp proven_booleans({:is_boolean, _, [expr]}),
+    do: MapSet.new([normalize_ast(expr)])
+
+  defp proven_booleans({{:., _, [{:__aliases__, _, [:Kernel]}, :is_boolean]}, _, [expr]}),
+    do: MapSet.new([normalize_ast(expr)])
+
+  defp proven_booleans(_), do: MapSet.new()
+
+  defp normalize_ast(ast) do
+    Macro.prewalk(ast, fn
+      {form, _meta, args} -> {form, [], args}
+      other -> other
+    end)
+  end
 
   defp head_name({:when, _, [inner, _]}), do: head_name(inner)
   defp head_name({name, _, _}) when is_atom(name), do: name

@@ -35,16 +35,17 @@ defmodule Mix.Tasks.Credence.Check.AnalyserTest do
     end
 
     test "collapses multi-line messages to one line" do
-      # Use a rule whose default message wraps. `string_to_atom_unsafe`
+      # Use a rule whose default message wraps. `binary_to_term_without_safe`
       # has a long advisory blurb — we expect single-line output.
       source = """
-      defmodule Atomy do
-        def f(s), do: String.to_atom(s)
+      defmodule Termy do
+        def f(b), do: :erlang.binary_to_term(b)
       end
       """
 
-      assert [%{rule: :string_to_atom_unsafe, message: message}] =
-               Analyser.analyse_source(source) |> Enum.filter(&(&1.rule == :string_to_atom_unsafe))
+      assert [%{rule: :binary_to_term_without_safe, message: message}] =
+               Analyser.analyse_source(source)
+               |> Enum.filter(&(&1.rule == :binary_to_term_without_safe))
 
       refute String.contains?(message, "\n")
     end
@@ -62,38 +63,38 @@ defmodule Mix.Tasks.Credence.Check.AnalyserTest do
   end
 
   describe "analyse_source/1 — inline # credence:<rule> suppression" do
-    @nested "defmodule M do\n  def f(s), do: String.to_atom(String.trim(s))\nend\n"
+    @nested "defmodule M do\n  def f(b), do: :erlang.binary_to_term(b)\nend\n"
 
     test "a reasoned trailing directive drops the finding" do
       source = """
       defmodule M do
-        def f(s), do: String.to_atom(s) # credence:string_to_atom_unsafe — input is from a fixed allowlist
+        def f(b), do: :erlang.binary_to_term(b) # credence:binary_to_term_without_safe — input is trusted
       end
       """
 
-      refute Enum.any?(Analyser.analyse_source(source), &(&1.rule == :string_to_atom_unsafe))
+      refute Enum.any?(Analyser.analyse_source(source), &(&1.rule == :binary_to_term_without_safe))
     end
 
     test "a reasoned directive on the line above drops the finding" do
       source = """
       defmodule M do
-        # credence:string_to_atom_unsafe — input is from a fixed allowlist
-        def f(s), do: String.to_atom(s)
+        # credence:binary_to_term_without_safe — input is trusted
+        def f(b), do: :erlang.binary_to_term(b)
       end
       """
 
-      refute Enum.any?(Analyser.analyse_source(source), &(&1.rule == :string_to_atom_unsafe))
+      refute Enum.any?(Analyser.analyse_source(source), &(&1.rule == :binary_to_term_without_safe))
     end
 
     test "a reasonless directive still suppresses but is itself reported as a boundary finding" do
       source = """
       defmodule M do
-        def f(s), do: String.to_atom(s) # credence:string_to_atom_unsafe
+        def f(b), do: :erlang.binary_to_term(b) # credence:binary_to_term_without_safe
       end
       """
 
       issues = Analyser.analyse_source(source)
-      refute Enum.any?(issues, &(&1.rule == :string_to_atom_unsafe))
+      refute Enum.any?(issues, &(&1.rule == :binary_to_term_without_safe))
 
       assert nag = Enum.find(issues, &(&1.rule == :credence_suppression_without_reason))
       assert nag.line == 2
@@ -105,15 +106,15 @@ defmodule Mix.Tasks.Credence.Check.AnalyserTest do
     test "a directive for a different rule leaves the finding in place" do
       source = """
       defmodule M do
-        def f(s), do: String.to_atom(s) # credence:nested_calls_should_pipe — wrong rule
+        def f(b), do: :erlang.binary_to_term(b) # credence:nested_calls_should_pipe — wrong rule
       end
       """
 
-      assert Enum.any?(Analyser.analyse_source(source), &(&1.rule == :string_to_atom_unsafe))
+      assert Enum.any?(Analyser.analyse_source(source), &(&1.rule == :binary_to_term_without_safe))
     end
 
     test "leaves an unannotated finding untouched" do
-      assert Enum.any?(Analyser.analyse_source(@nested), &(&1.rule == :string_to_atom_unsafe))
+      assert Enum.any?(Analyser.analyse_source(@nested), &(&1.rule == :binary_to_term_without_safe))
     end
   end
 
@@ -234,12 +235,12 @@ defmodule Mix.Tasks.Credence.Check.AnalyserTest do
 
       File.write!(path, """
       defmodule Smoke do
-        def f(s), do: String.to_atom(s)
+        def f(b), do: :erlang.binary_to_term(b)
       end
       """)
 
       assert {^path, issues, line_count} = Analyser.analyse(path)
-      assert Enum.any?(issues, &(&1.rule == :string_to_atom_unsafe))
+      assert Enum.any?(issues, &(&1.rule == :binary_to_term_without_safe))
       # 3 non-empty lines in the fixture
       assert line_count == 3
     end

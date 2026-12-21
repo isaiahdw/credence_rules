@@ -229,5 +229,39 @@ defmodule CredenceRules.Pattern.QueryInEnumMapTest do
       assert [_] = analyze("Enum.each(owners, &Repo.delete!/1)")
       assert [_] = analyze("Enum.map(users, fn user -> user |> Repo.preload(:posts) end)")
     end
+
+    test "does NOT flag a loop over a local function whose every clause returns a literal list" do
+      source = ~S"""
+      defmodule Identities do
+        def find(repo, pkg, name, provider) do
+          repo
+          |> package_queries(pkg, name)
+          |> Enum.flat_map(&(&1 |> for_provider(provider) |> Repo.all()))
+        end
+
+        defp package_queries(_repo, nil, _name), do: []
+        defp package_queries(repo, pkg, _name), do: [q1(repo), q2(pkg)]
+      end
+      """
+
+      assert analyze(source) == []
+    end
+
+    test "flags a loop over a local function when a clause does not return a literal list" do
+      source = ~S"""
+      defmodule Identities do
+        def find(repo, pkg, provider) do
+          repo
+          |> package_queries(pkg)
+          |> Enum.flat_map(&(&1 |> for_provider(provider) |> Repo.all()))
+        end
+
+        defp package_queries(_repo, nil), do: []
+        defp package_queries(repo, pkg), do: fetch_queries(repo, pkg)
+      end
+      """
+
+      assert [_] = analyze(source)
+    end
   end
 end

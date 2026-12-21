@@ -48,7 +48,9 @@ defmodule CredenceRules.CrossFile.DocFalseOnPublicFunction do
 
   - OTP callbacks (`init`, `handle_call`, `handle_cast`, `handle_info`,
     `handle_continue`, `terminate`, `code_change`, `format_status`,
-    `child_spec`, `start_link`) and any `def` under `@impl true`
+    `child_spec`, `start_link`) and any `def` under `@impl` (such as
+    `@impl true`, `@impl MyBehaviour`, or `@impl :erlang_behaviour`;
+    not `@impl false`)
   - `:logger` handler callbacks: `log/2`, `adding_handler/1`,
     `removing_handler/1`, `changing_config/3`, `filter_config/1`
   - dunder functions (`__using__`, `__before_compile__`,
@@ -175,7 +177,12 @@ defmodule CredenceRules.CrossFile.DocFalseOnPublicFunction do
     referenced = referenced_names(ast)
 
     {_ast, %{hits: hits, modules: modules}} =
-      Macro.traverse(ast, %{hits: [], modules: [], armed?: false, scopes: []}, &enter/2, &leave/2)
+      Macro.traverse(
+        ast,
+        %{hits: [], modules: [], armed?: false, impl?: false, scopes: []},
+        &enter/2,
+        &leave/2
+      )
 
     ast
     |> references()
@@ -194,43 +201,50 @@ defmodule CredenceRules.CrossFile.DocFalseOnPublicFunction do
 
   defp enter({:defmodule, _, [name | _]} = node, %{scopes: scopes, modules: modules} = acc) do
     module = qualify(ModuleGraph.module_name(name), scopes)
-    {node, %{acc | scopes: [module | scopes], modules: [module | modules]}}
+    {node, %{acc | scopes: [module | scopes], modules: [module | modules], armed?: false, impl?: false}}
   end
 
   defp enter({scope, _, args} = node, %{scopes: scopes} = acc)
        when scope in @opaque_scopes and is_list(args) do
-    {node, %{acc | scopes: [:unknown | scopes]}}
+    {node, %{acc | scopes: [:unknown | scopes], armed?: false, impl?: false}}
   end
 
   # `@doc false` arms the next public `def`.
   defp enter({:@, _, [{:doc, _, [false]}]} = node, acc), do: {node, %{acc | armed?: true}}
 
-  # `@impl true` marks a callback, where `@doc false` belongs.
-  defp enter({:@, _, [{:impl, _, [true]}]} = node, acc), do: {node, %{acc | armed?: false}}
+  # `@impl false` explicitly marks a non-callback; any other `@impl` marks a callback.
+  defp enter({:@, _, [{:impl, _, [false]}]} = node, acc), do: {node, %{acc | impl?: false}}
+  defp enter({:@, _, [{:impl, _, [_]}]} = node, acc), do: {node, %{acc | impl?: true}}
 
   defp enter({:@, _, [{attribute, _, _}]} = node, acc) when attribute in [:doc, :moduledoc],
     do: {node, %{acc | armed?: false}}
 
-  defp enter({:def, meta, [head | _]} = node, %{armed?: true, scopes: scopes} = acc) do
-    acc = %{acc | armed?: false}
+  defp enter({:def, meta, [head | _]} = node, %{armed?: armed?, impl?: impl?, scopes: scopes} = acc) do
+    acc = %{acc | armed?: false, impl?: false}
 
-    case def_name_arity(head) do
-      {name, arity} when is_atom(name) ->
-        if exempt?(name, arity),
-          do: {node, acc},
-          else: {node, %{acc | hits: [hit(meta, name, arity, scopes) | acc.hits]}}
+    if armed? and not impl? do
+      case def_name_arity(head) do
+        {name, arity} when is_atom(name) ->
+          if exempt?(name, arity),
+            do: {node, acc},
+            else: {node, %{acc | hits: [hit(meta, name, arity, scopes) | acc.hits]}}
 
-      nil ->
-        {node, acc}
+        nil ->
+          {node, acc}
+      end
+    else
+      {node, acc}
     end
   end
 
-  defp enter({:defp, _, _} = node, acc), do: {node, %{acc | armed?: false}}
+  defp enter({kind, _, _} = node, acc) when kind in [:defp, :defmacro, :defmacrop, :defdelegate],
+    do: {node, %{acc | armed?: false, impl?: false}}
+
   defp enter(node, acc), do: {node, acc}
 
   defp leave({scope, _, args} = node, %{scopes: [_ | scopes]} = acc)
        when scope in [:defmodule | @opaque_scopes] and is_list(args),
-       do: {node, %{acc | scopes: scopes}}
+       do: {node, %{acc | scopes: scopes, armed?: false, impl?: false}}
 
   defp leave(node, acc), do: {node, acc}
 

@@ -1,11 +1,22 @@
-defmodule CredenceRules.Pattern.StringToAtomUnsafeTest do
+defmodule CredenceRules.CrossFile.StringToAtomUnsafeTest do
   use ExUnit.Case, async: true
 
-  alias CredenceRules.Pattern.StringToAtomUnsafe
+  alias CredenceRules.CrossFile.StringToAtomUnsafe
 
   defp analyze(source, opts \\ []) do
     {:ok, ast} = Code.string_to_quoted(source)
-    StringToAtomUnsafe.check(ast, opts)
+    path = Keyword.get(opts, :source_path, "lib/sample.ex")
+    StringToAtomUnsafe.check([{path, ast}], opts)
+  end
+
+  defp analyze_files(files) do
+    parsed =
+      Enum.map(files, fn {path, source} ->
+        {:ok, ast} = Code.string_to_quoted(source)
+        {path, ast}
+      end)
+
+    StringToAtomUnsafe.check(parsed, [])
   end
 
   describe "check/2 — flagged" do
@@ -25,6 +36,18 @@ defmodule CredenceRules.Pattern.StringToAtomUnsafeTest do
 
     test "flags :erlang.list_to_atom/1" do
       assert [_] = analyze(~S":erlang.list_to_atom(charlist)")
+    end
+
+    test "flags :erlang.binary_to_atom/2 and String.to_atom/1 on Sourceror-parsed ASTs" do
+      source = ~S"""
+      defmodule MyApp.Parser do
+        def a(bin), do: :erlang.binary_to_atom(bin, :utf8)
+        def b(str), do: String.to_atom(str)
+      end
+      """
+
+      ast = Sourceror.parse_string!(source)
+      assert [_, _] = StringToAtomUnsafe.check([{"lib/my_app/parser.ex", ast}], [])
     end
   end
 
@@ -271,6 +294,89 @@ defmodule CredenceRules.Pattern.StringToAtomUnsafeTest do
       def key(suffix) do
         prefix = System.get_env("PREFIX")
         String.to_atom(prefix <> suffix)
+      end
+      """
+
+      assert [_] = analyze(source)
+    end
+  end
+
+  describe "check/2 — cross-file literal-string functions and defp Atom.to_string params" do
+    test "does NOT flag interpolation calling a project function that only returns string literals" do
+      files = [
+        {"lib/controller.ex",
+         ~S"""
+         defmodule MyAppWeb.IssueController do
+           alias MyApp.NewsIssue
+
+           defp template_for_issue(issue) do
+             String.to_atom("show_#{NewsIssue.layout(issue)}")
+           end
+         end
+         """},
+        {"lib/news_issue.ex",
+         ~S"""
+         defmodule MyApp.NewsIssue do
+           def layout(%{slug: slug}) do
+             if slug <= 267, do: "v1", else: "v2"
+           end
+         end
+         """}
+      ]
+
+      assert analyze_files(files) == []
+    end
+
+    test "flags interpolation calling a project function that may return non-literal strings" do
+      files = [
+        {"lib/controller.ex",
+         ~S"""
+         defmodule MyAppWeb.IssueController do
+           alias MyApp.NewsIssue
+
+           defp template_for_issue(issue) do
+             String.to_atom("show_#{NewsIssue.layout(issue)}")
+           end
+         end
+         """},
+        {"lib/news_issue.ex",
+         ~S"""
+         defmodule MyApp.NewsIssue do
+           def layout(%{slug: slug}), do: slug
+         end
+         """}
+      ]
+
+      assert [issue] = analyze_files(files)
+      assert issue.meta.path == "lib/controller.ex"
+    end
+
+    test "does NOT flag String.to_atom on a defp parameter always passed Atom.to_string/1" do
+      source = ~S"""
+      defmodule Matcher do
+        def exports(list) do
+          for {fun, arity} <- list, do: function_or_macro(Atom.to_string(fun), fun, arity)
+        end
+
+        defp function_or_macro("MACRO-" <> name, _, arity),
+          do: {String.to_atom(name), arity - 1, :macro}
+
+        defp function_or_macro(_, fun, arity), do: {fun, arity, :function}
+      end
+      """
+
+      assert analyze(source) == []
+    end
+
+    test "flags String.to_atom on a defp parameter when not all callers pass Atom.to_string/1" do
+      source = ~S"""
+      defmodule Matcher do
+        def exports(list, raw) do
+          [function_or_macro(Atom.to_string(:foo), :foo, 1), function_or_macro(raw, :bar, 1)]
+        end
+
+        defp function_or_macro("MACRO-" <> name, _, arity),
+          do: {String.to_atom(name), arity - 1, :macro}
       end
       """
 

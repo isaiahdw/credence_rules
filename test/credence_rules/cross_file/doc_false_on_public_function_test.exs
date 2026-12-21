@@ -420,6 +420,77 @@ defmodule CredenceRules.CrossFile.DocFalseOnPublicFunctionTest do
       assert [] = analyze(source)
     end
 
+    test "does NOT flag @doc false on @impl MyBehaviour or @impl :erlang_behaviour callbacks" do
+      source = ~S"""
+      defmodule MyApp.Callbacks do
+        @doc false
+        @impl MyApp.Behaviour
+        def run(arg), do: arg
+
+        @doc false
+        @impl :gen_statem
+        def callback_mode, do: :state_functions
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+
+    test "does NOT flag @doc false regardless of @impl ordering or intervening @spec" do
+      source = ~S"""
+      defmodule MyApp.Ordered do
+        @impl MyApp.Behaviour
+        @doc false
+        def first(x), do: x
+
+        @impl :erlang_behaviour
+        @spec second(term()) :: term()
+        @doc false
+        def second(x), do: x
+
+        @doc false
+        @spec third(term()) :: term()
+        @impl MyApp.Behaviour
+        def third(x), do: x
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+
+    test "flags @doc false on @impl false functions" do
+      source = ~S"""
+      defmodule MyApp.NotACallback do
+        @doc false
+        @impl false
+        def helper_a, do: :ok
+
+        @impl false
+        @doc false
+        def helper_b, do: :ok
+      end
+      """
+
+      assert [%{meta: %{name: :helper_a}}, %{meta: %{name: :helper_b}}] = analyze(source)
+    end
+
+    test "does not leak @impl from an unarmed callback to a following @doc false function" do
+      source = ~S"""
+      defmodule MyApp.NoLeak do
+        @impl MyApp.Behaviour
+        def callback(x), do: x
+
+        @doc false
+        def helper_a, do: :ok
+
+        @doc false
+        def helper_b, do: :ok
+      end
+      """
+
+      assert [%{meta: %{name: :helper_a}}, %{meta: %{name: :helper_b}}] = analyze(source)
+    end
+
     test "does NOT flag OTP callback names without @impl, guarded or not" do
       source = ~S"""
       defmodule MyApp.Server do

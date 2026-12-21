@@ -136,7 +136,7 @@ defmodule CredenceRules.Pattern.AtomInterpolation do
   A hand-written `:erlang.binary_to_atom(var, :utf8)` never looks like
   this, which is what makes the two shapes separable.
 
-  Used by `CredenceRules.Pattern.StringToAtomUnsafe` to skip the
+  Used by `CredenceRules.CrossFile.StringToAtomUnsafe` to skip the
   sites this rule reports.
 
       iex> alias CredenceRules.Pattern.AtomInterpolation

@@ -26,8 +26,9 @@ defmodule CredenceRules.Changed do
     is changed, whatever its line: the file it attaches to, or one
     listed in its `meta.files` or `meta.involved_files`. A duplicate or
     cycle that a change creates is reported even when the finding
-    attaches to an unchanged file. A `doc_false_on_public_function`
-    finding names one function, so it is kept when its line is changed.
+    attaches to an unchanged file. A `doc_false_on_public_function` or
+    `string_to_atom_unsafe` finding names one line, so it is kept when
+    its line is changed.
     `:cross_file_rule_crashed` is always kept.
 
   The task also reports a `hub_module` or `module_instability` finding
@@ -38,7 +39,7 @@ defmodule CredenceRules.Changed do
   alias CredenceRules.Changed.{Diff, Git}
 
   # Cross-file rules whose finding sits on the one line it is about.
-  @line_scoped_rules [:doc_false_on_public_function]
+  @line_scoped_rules [:doc_false_on_public_function, :string_to_atom_unsafe]
 
   @enforce_keys [:base, :merge_base, :files]
   defstruct [:base, :merge_base, :files, deleted: []]

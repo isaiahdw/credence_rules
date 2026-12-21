@@ -690,7 +690,7 @@ Boundaries against untrusted input and atom-table / GC blowup.
 | `jason_decode_atom_keys` | string keys, or `keys: :atoms!`. Flags `Jason.decode/2`, `Jason.decode!/2`, `Poison.decode/2`, `Poison.decode!/2` with `keys: :atoms`, `:jsx.decode/2` with `labels: :atom` and `:jsone.decode/2` with `keys: :atom`, nested or piped: every key of the input becomes an atom that is never garbage collected. |
 | `atom_interpolation` | confirm the interpolated values are bounded (advisory — `:"a_#{b}"` has no `to_existing_atom` sugar form) |
 | `mix_shell_outside_mix_task` | `Logger.<level>` or caller-injected `notify` callback (Mix is unavailable in releases) |
-| `truthy_guard_non_boolean` | a guard that evaluates to a boolean (`when is_binary(x)`, `when x != nil`). Flags a `when` guard that tests a value for truthiness: a guard matches only on the literal `true`, so a truthy non-boolean never matches. A variable, field or key whose name ends in `?` is not flagged. |
+| `truthy_guard_non_boolean` | a guard that evaluates to a boolean (`when is_binary(x)`, `when x != nil`). Flags a `when` guard that tests a value for truthiness: a guard matches only on the literal `true`, so a truthy non-boolean never matches. A variable, field or key whose name ends in `?` or is already proven boolean via `is_boolean/1` earlier in the same `and` chain is not flagged. Confidence is `:medium`. |
 
 ### Configuration
 

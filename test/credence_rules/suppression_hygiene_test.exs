@@ -118,7 +118,7 @@ defmodule CredenceRules.SuppressionHygieneTest do
     test "reports an unused and an unknown directive" do
       source = """
       defmodule M do
-        # credence:string_to_atom_unsafe — input is a fixed set
+        # credence:binary_to_term_without_safe — input is trusted
         def f(x), do: x
 
         # credence:no_such_rule — reason
@@ -135,8 +135,8 @@ defmodule CredenceRules.SuppressionHygieneTest do
     test "keeps quiet about a directive that suppresses a finding" do
       source = """
       defmodule M do
-        # credence:string_to_atom_unsafe — input is a fixed set
-        def f(x), do: String.to_atom(x)
+        # credence:binary_to_term_without_safe — input is trusted
+        def f(x), do: :erlang.binary_to_term(x)
       end
       """
 

@@ -1,11 +1,21 @@
-defmodule CredenceRules.Pattern.BangFunctionThatDoesntRaiseTest do
+defmodule CredenceRules.CrossFile.BangFunctionThatDoesntRaiseTest do
   use ExUnit.Case, async: true
 
-  alias CredenceRules.Pattern.BangFunctionThatDoesntRaise
+  alias CredenceRules.CrossFile.BangFunctionThatDoesntRaise
 
   defp analyze(source) do
     {:ok, ast} = Code.string_to_quoted(source)
-    BangFunctionThatDoesntRaise.check(ast, [])
+    BangFunctionThatDoesntRaise.check([{"lib/sample.ex", ast}], [])
+  end
+
+  defp analyze_files(files) do
+    parsed =
+      Enum.map(files, fn {path, source} ->
+        {:ok, ast} = Code.string_to_quoted(source)
+        {path, ast}
+      end)
+
+    BangFunctionThatDoesntRaise.check(parsed, [])
   end
 
   describe "check/2 — flagged" do
@@ -251,6 +261,58 @@ defmodule CredenceRules.Pattern.BangFunctionThatDoesntRaiseTest do
 
       assert [issue] = analyze(source)
       assert issue.message =~ "load!/1"
+    end
+  end
+
+  describe "check/2 — cross-file transitive raises" do
+    test "does NOT flag a bang function calling a project function that raises" do
+      files = [
+        {"lib/app.ex",
+         ~S"""
+         defmodule MyApp.Application do
+           defp set_local_file_system!() do
+             fs = MyApp.FileSystem.Local.new(default_path: "/tmp")
+             :persistent_term.put(:fs, fs)
+           end
+         end
+         """},
+        {"lib/file_system/local.ex",
+         ~S"""
+         defmodule MyApp.FileSystem.Local do
+           def new(opts \\ []) do
+             assert_dir_path!(opts[:default_path])
+             %{opts: opts}
+           end
+         end
+         """}
+      ]
+
+      assert analyze_files(files) == []
+    end
+
+    test "flags a bang function calling a project function that does not raise" do
+      files = [
+        {"lib/app.ex",
+         ~S"""
+         defmodule MyApp.Application do
+           defp set_local_file_system!() do
+             MyApp.FileSystem.Local.new(default_path: "/tmp")
+           end
+         end
+         """},
+        {"lib/file_system/local.ex",
+         ~S"""
+         defmodule MyApp.FileSystem.Local do
+           def new(opts \\ []) do
+             %{opts: opts}
+           end
+         end
+         """}
+      ]
+
+      assert [issue] = analyze_files(files)
+      assert issue.meta.path == "lib/app.ex"
+      assert issue.message =~ "set_local_file_system!/0"
     end
   end
 end

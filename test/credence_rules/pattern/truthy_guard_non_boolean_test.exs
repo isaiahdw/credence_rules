@@ -315,4 +315,52 @@ defmodule CredenceRules.Pattern.TruthyGuardNonBooleanTest do
       assert [_] = analyze("def run(opts) when Map.get(opts, :force), do: :ok")
     end
   end
+
+  describe "check/2 — proven boolean via is_boolean/1 in `and` chains" do
+    test "does NOT flag expressions proven boolean earlier in an `and` chain" do
+      sources = [
+        ~S|defmodule M do; def f(x) when is_boolean(x) and x, do: :ok; end|,
+        ~S|defmodule M do; def f(x) when Kernel.is_boolean(x) and x, do: :ok; end|,
+        ~S|defmodule M do; def f(x, y) when is_boolean(x) and is_atom(y) and x, do: :ok; end|,
+        ~S|defmodule M do; def f(state) when is_boolean(state.flag) and state.flag, do: :ok; end|,
+        ~S|defmodule M do; def f(opts) when is_boolean(opts[:flag]) and opts[:flag], do: :ok; end|,
+        ~S|defmodule M do; def f(opts) when is_boolean(Map.get(opts, :flag)) and Map.get(opts, :flag), do: :ok; end|,
+        ~S|defmodule M do; def f(opts) when is_boolean(Keyword.get(opts, :flag)) and Keyword.get(opts, :flag), do: :ok; end|
+      ]
+
+      for source <- sources do
+        assert [] = analyze(source), "expected not to flag: #{source}"
+      end
+    end
+
+    test "Sourceror parity for is_boolean/1 proofs" do
+      assert [] = analyze_sourceror("defmodule M do\n  def f(x) when is_boolean(x) and x, do: :ok\nend")
+
+      assert [] =
+               analyze_sourceror(
+                 "defmodule M do\n  def f(state) when is_boolean(state.flag) and state.flag, do: :ok\nend"
+               )
+    end
+
+    test "still flags when is_boolean/1 proof does not hold" do
+      sources = [
+        ~S|defmodule M do; def f(x) when is_boolean(x) or x, do: :ok; end|,
+        ~S|defmodule M do; def f(x) when is_boolean(x) when x, do: :ok; end|,
+        ~S|defmodule M do; def f(x) when x and is_boolean(x), do: :ok; end|,
+        ~S|defmodule M do; def f(x, y) when is_boolean(x) and y, do: :ok; end|,
+        ~S|defmodule M do; def f(x) when not is_boolean(x) and x, do: :ok; end|
+      ]
+
+      for source <- sources do
+        assert [_] = analyze(source), "expected to flag: #{source}"
+      end
+    end
+  end
+
+  describe "metadata" do
+    test "reports :high severity and :medium confidence" do
+      assert TruthyGuardNonBoolean.severity() == :high
+      assert TruthyGuardNonBoolean.confidence() == :medium
+    end
+  end
 end

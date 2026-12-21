@@ -64,8 +64,10 @@ defmodule CredenceRules.Pattern.QueryInEnumMap do
   - **Ecto migrations** — a file under `priv/…/migrations` or a module
     that uses `Ecto.Migration`. A data backfill runs once, against the
     schema as it is at that migration.
-  - **A literal list** — `Enum.each([:a, :b], …)`, `for t <- ~w(a b)a`.
-    The number of round trips is fixed in the source.
+  - **A literal list** — `Enum.each([:a, :b], …)`, `for t <- ~w(a b)a`,
+    or a call to a local function in the same module whose every clause
+    returns a literal list. The number of round trips is fixed in the
+    source.
   - **One transaction per element** — `Repo` calls inside
     `Repo.transaction(fn -> … end)` / `Repo.transact/1`, and the
     transaction call itself. The loop commits each element on its own,
@@ -109,11 +111,13 @@ defmodule CredenceRules.Pattern.QueryInEnumMap do
     if TestPath.test_file?(opts) or migration?(ast, opts) do
       []
     else
+      fixed_list_funs = literal_list_funs(ast)
+
       # When one line holds several flagged calls, the last of them is
       # the one reported.
       ast
       |> loops()
-      |> Enum.filter(&per_element_query?/1)
+      |> Enum.filter(&per_element_query?(&1, fixed_list_funs))
       |> Enum.map(&build_issue/1)
       |> Enum.reverse()
       |> Enum.uniq_by(& &1.meta.line)
@@ -210,18 +214,75 @@ defmodule CredenceRules.Pattern.QueryInEnumMap do
   defp body({:&, _, [code]}), do: %{code: code, element: :capture}
   defp body(code), do: %{code: code, element: nil}
 
-  defp per_element_query?(%{sources: sources, bodies: bodies}) do
+  defp per_element_query?(%{sources: sources, bodies: bodies}, fixed_list_funs) do
     calls = Enum.flat_map(bodies, &repo_calls/1)
 
     calls != [] and
-      not Enum.all?(sources, &literal_list?/1) and
+      not Enum.all?(sources, &fixed_list?(&1, fixed_list_funs)) and
       not (Enum.any?(sources, &batches?/1) and Enum.all?(calls, &(&1.fun in @bulk_writes))) and
       not Enum.all?(calls, &(&1.fun in @query_reads and &1.element_query?))
+  end
+
+  defp fixed_list?(source, fixed_list_funs) do
+    literal_list?(source) or local_literal_list_call?(source, fixed_list_funs)
   end
 
   defp literal_list?(source) when is_list(source), do: true
   defp literal_list?({sigil, _, [_, _]}) when sigil in [:sigil_w, :sigil_W], do: true
   defp literal_list?(_source), do: false
+
+  defp local_literal_list_call?({:|>, _, [_lhs, {name, _, args}]}, fixed_list_funs)
+       when is_atom(name) and is_list(args) do
+    MapSet.member?(fixed_list_funs, {name, length(args) + 1})
+  end
+
+  defp local_literal_list_call?({name, _, args}, fixed_list_funs)
+       when is_atom(name) and is_list(args) do
+    MapSet.member?(fixed_list_funs, {name, length(args)})
+  end
+
+  defp local_literal_list_call?(_source, _fixed_list_funs), do: false
+
+  # `{name, arity}` of every local `def`/`defp` whose every clause
+  # returns a literal list.
+  defp literal_list_funs(ast) do
+    {_ast, clauses} =
+      Macro.prewalk(ast, %{}, fn
+        {def_kind, _, [head, [{:do, body}]]} = node, acc when def_kind in [:def, :defp] ->
+          case def_name_arity(head) do
+            {:ok, key} -> {node, Map.update(acc, key, [body], &[body | &1])}
+            :error -> {node, acc}
+          end
+
+        node, acc ->
+          {node, acc}
+      end)
+
+    for {key, bodies} <- clauses,
+        Enum.all?(bodies, &returns_literal_list?/1),
+        into: MapSet.new(),
+        do: key
+  end
+
+  defp def_name_arity({:when, _, [head, _guard]}), do: def_name_arity(head)
+  defp def_name_arity({name, _, nil}) when is_atom(name), do: {:ok, {name, 0}}
+  defp def_name_arity({name, _, args}) when is_atom(name) and is_list(args), do: {:ok, {name, length(args)}}
+  defp def_name_arity(_), do: :error
+
+  defp returns_literal_list?({:__block__, _, [_ | _] = exprs}),
+    do: exprs |> List.last() |> returns_literal_list?()
+
+  defp returns_literal_list?({:if, _, [_cond, blocks]}) when is_list(blocks) do
+    case {AstKeyword.get(blocks, :do), AstKeyword.get(blocks, :else)} do
+      {do_branch, else_branch} when not is_nil(do_branch) and not is_nil(else_branch) ->
+        returns_literal_list?(do_branch) and returns_literal_list?(else_branch)
+
+      _ ->
+        false
+    end
+  end
+
+  defp returns_literal_list?(expr), do: literal_list?(expr)
 
   # `Enum.chunk_every(...)`, `Enum.group_by(...)`, or a pipe that ends
   # in one.
