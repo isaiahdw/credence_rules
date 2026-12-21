@@ -12,15 +12,15 @@ their GitHub description.
 
 | Repository | Commit | Kind | Lines | Findings per 1,000 lines | Severity-weighted per 1,000 lines | Strict-failing per 1,000 lines |
 |---|---|---|---|---|---|---|
-| `hexpm/hexpm` | `288b29d` | Maintained | 182,400 | 6.2 | 10.5 | 0.25 |
-| `livebook-dev/livebook` | `932cf1d` | Maintained | 90,636 | 7.5 | 14.0 | 0.71 |
-| `thechangelog/changelog.com` | `31c4330` | Maintained | 32,141 | 17.5 | 30.5 | 1.18 |
-| `tpendragon/glamscribe` | `ba8e7eb` | Vibe-coded | 54,793 | 8.5 | 17.5 | 0.22 |
-| `noxiouz/vibe-game-portal` | `687419e` | Vibe-coded | 8,053 | 15.5 | 20.9 | 0.00 |
-| `brendon9x/snap_vault` | `f4dadf4` | Vibe-coded | 7,805 | 16.1 | 30.5 | 0.77 |
-| `pikdum/nx_tinygrad` | `97831d8` | Vibe-coded | 4,832 | 19.7 | 30.8 | 0.83 |
-| `supermaciz/katanaute` | `860d475` | Vibe-coded | 3,946 | 9.4 | 12.9 | 0.00 |
-| `cheerfulstoic/borderland_jomo` | `f7629e1` | Vibe-coded | 1,667 | 12.0 | 16.8 | 0.00 |
+| `hexpm/hexpm` | `288b29d` | Maintained | 182,400 | 5.0 | 8.2 | 0.20 |
+| `livebook-dev/livebook` | `932cf1d` | Maintained | 90,636 | 5.8 | 10.0 | 0.39 |
+| `thechangelog/changelog.com` | `31c4330` | Maintained | 32,141 | 16.3 | 28.7 | 1.06 |
+| `tpendragon/glamscribe` | `ba8e7eb` | Vibe-coded | 54,793 | 6.3 | 11.7 | 0.20 |
+| `noxiouz/vibe-game-portal` | `687419e` | Vibe-coded | 8,053 | 14.8 | 18.1 | 0.00 |
+| `brendon9x/snap_vault` | `f4dadf4` | Vibe-coded | 7,805 | 13.6 | 25.6 | 0.77 |
+| `pikdum/nx_tinygrad` | `97831d8` | Vibe-coded | 4,832 | 15.7 | 24.6 | 0.83 |
+| `supermaciz/katanaute` | `860d475` | Vibe-coded | 3,946 | 6.8 | 8.4 | 0.00 |
+| `cheerfulstoic/borderland_jomo` | `f7629e1` | Vibe-coded | 1,667 | 11.4 | 15.6 | 0.00 |
 
 The list with full commit ids is `eval/corpus.json`.
 
