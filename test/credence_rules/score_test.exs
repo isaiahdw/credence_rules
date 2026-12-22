@@ -217,4 +217,15 @@ defmodule CredenceRules.ScoreTest do
       end
     end
   end
+
+  describe "per_kloc" do
+    test "is nil when no lines were counted" do
+      assert Score.compute([finding(:rescue_catch_all, :high)]).per_kloc == nil
+    end
+
+    test "gives findings and weighted findings per 1,000 lines" do
+      score = Score.compute([finding(:rescue_catch_all, :high)], %{"lib/a.ex" => 250})
+      assert score.per_kloc == %{findings: 4.0, weighted: 20.0}
+    end
+  end
 end

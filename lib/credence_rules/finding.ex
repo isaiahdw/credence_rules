@@ -90,6 +90,8 @@ defmodule CredenceRules.Finding do
     repeated_subtree_in_module: :medium,
     repeated_case_arm_body: :medium,
     cross_file_duplicate_block: :medium,
+    cross_file_near_duplicate: :medium,
+    doc_false_on_public_function: :medium,
     large_defstruct: :medium,
     vague_test_name: :low,
     manager_service_module_name: :low,
@@ -296,6 +298,16 @@ defmodule CredenceRules.Finding do
     |> binary_part(0, 16)
   end
 
+  @doc """
+  The key that identifies a finding in a baseline: its attached
+  `:fingerprint` when it has one, `fingerprint/1` of it otherwise.
+  `CredenceRules.Baseline.diff/2` and the formatters' "baselined"
+  labels both use this key, so they agree on every finding.
+  """
+  @spec key(map()) :: String.t()
+  def key(%{fingerprint: fingerprint}) when is_binary(fingerprint), do: fingerprint
+  def key(finding), do: fingerprint(finding)
+
   # Whitespace collapse only — no truncation. Long cross-file
   # messages (cycle members, file lists) keep their distinguishing
   # tail intact, so SHA-256 over the full normalised message can
@@ -319,11 +331,15 @@ defmodule CredenceRules.Finding do
   # `lib/credence_rules/cross_file/` and `lib/credence_rules/pattern/`:
   #
   # - `source` / `target` — forbidden_module_dependency,
-  #   no_internal_module_crossing
-  # - `cycle` — circular_dependency (list of module names)
-  # - `files` — cross_file_duplicate_block (sorted file list)
-  # - `cluster_id` — cross_file_duplicate_block (subtree hash —
-  #   distinguishes clusters with same files/size/count)
+  #   no_internal_module_crossing, layer_violation
+  # - `cycle` — circular_dependency (list of module names),
+  #   layer_violation (list of layer names)
+  # - `files` — cross_file_duplicate_block, cross_file_near_duplicate
+  #   (sorted file list)
+  # - `cluster_id` — cross_file_duplicate_block (canonical-form hash —
+  #   distinguishes clusters with same files/size/count);
+  #   cross_file_near_duplicate (hash of the member functions' paths
+  #   and names)
   # - `function` — fat_controller, iosp_*, etc.
   # - `source_modules` / `target_modules` — hub_module
   #
@@ -500,6 +516,40 @@ defmodule CredenceRules.Finding do
 
       module ->
         if function_exported?(module, :carve_outs, 0), do: module.carve_outs(), else: []
+    end
+  end
+
+  @doc """
+  Returns the rule's `@do_not`: the rewrite that would stop the rule
+  from matching while leaving the defect in place. `nil` when the rule
+  defines none.
+  """
+  @spec do_not_for(atom()) :: String.t() | nil
+  def do_not_for(rule) when is_atom(rule) do
+    case find_rule_module(rule) do
+      nil -> nil
+      module -> if function_exported?(module, :do_not, 0), do: module.do_not(), else: nil
+    end
+  end
+
+  @doc """
+  The severity a finding of `rule` carries: the rule module's
+  `@severity` when it sets one, else `severity_for/1`.
+  """
+  @spec severity(atom()) :: level()
+  def severity(rule) when is_atom(rule), do: override(rule, :severity) || severity_for(rule)
+
+  @doc """
+  The confidence a finding of `rule` carries: the rule module's
+  `@confidence` when it sets one, else `confidence_for/1`.
+  """
+  @spec confidence(atom()) :: level()
+  def confidence(rule) when is_atom(rule), do: override(rule, :confidence) || confidence_for(rule)
+
+  defp override(rule, attribute) do
+    case find_rule_module(rule) do
+      nil -> nil
+      module -> if function_exported?(module, attribute, 0), do: apply(module, attribute, []), else: nil
     end
   end
 end

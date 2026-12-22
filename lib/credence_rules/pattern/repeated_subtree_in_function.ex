@@ -1,7 +1,3 @@
-# credence-file:cross_file_duplicate_block — this module is an AST pattern
-#   matcher whose check/2 + Macro.prewalk + build_issue shape is the Rule
-#   contract itself, so the structural duplication is inherent to the form
-#   rather than a smell
 defmodule CredenceRules.Pattern.RepeatedSubtreeInFunction do
   @moduledoc """
   DRY rule: within a single function body, the same normalised AST
@@ -63,6 +59,12 @@ defmodule CredenceRules.Pattern.RepeatedSubtreeInFunction do
   generate findings for itself, every sentence inside it, and every
   word.
 
+  ## Locating the copies
+
+  The finding is reported at the first copy. The message gives where
+  the other copies start as line offsets from it, and
+  `meta.locations` lists every copy as `path:first-last`.
+
   ## Data tables aren't duplication
 
   Clusters whose every occurrence is a *pure data literal* — a row of a
@@ -74,6 +76,26 @@ defmodule CredenceRules.Pattern.RepeatedSubtreeInFunction do
   force the varying leaves through a positional interface and make the
   code worse. See `CredenceRules.AstClassify.pure_data?/1`. Pass
   `flag_pure_data_duplicates: true` to report them anyway.
+
+  ## A function called with different arguments isn't duplication
+
+  Clusters whose copies are one call to one function, with data for
+  arguments that differ between the copies, are dropped: five
+  `put_error(errors, company["name"] in [nil, ""], "name", "…")` steps,
+  or two `{:ok, x} <- fetch(store, id)` clauses of one `with` for
+  different ids. The function they call is the helper. The same call
+  written twice with the same arguments is reported. See
+  `CredenceRules.AstClassify.varied_call?/1`.
+
+  ## Ecto fragments and migrations
+
+  An Ecto `fragment("SQL", …)` repeated in one query is dropped: a
+  query that selects and orders by one expression writes it in both
+  clauses, and a function cannot return a fragment.
+
+  Modules that `use Ecto.Migration` are not checked. A migration lists
+  the columns of each table it creates and is not edited once it has
+  run.
 
   ## Logging idioms aren't duplication
 
@@ -90,6 +112,10 @@ defmodule CredenceRules.Pattern.RepeatedSubtreeInFunction do
 
   use CredenceRules.Rule
 
+  @do_not "Do not reshape one copy (reordered statements, pipe versus nested calls, an inserted no-op): the same logic is still repeated in the function."
+
+  @supersedes [:repeated_subtree_in_module]
+
   alias CredenceRules.{AstClassify, AstNormalize}
 
   @min_nodes 14
@@ -101,6 +127,9 @@ defmodule CredenceRules.Pattern.RepeatedSubtreeInFunction do
   def check(ast, opts) do
     {_ast, issues} =
       Macro.prewalk(ast, [], fn
+        {:defmodule, _meta, [_alias, kw]} = node, acc when is_list(kw) ->
+          if migration?(CredenceRules.AstKeyword.get(kw, :do)), do: {:migration, acc}, else: {node, acc}
+
         {kind, _meta, [_head, [{:do, body} | _]]} = node, acc when kind in [:def, :defp] ->
           {node, find_duplicates(body, opts) ++ acc}
 
@@ -118,6 +147,11 @@ defmodule CredenceRules.Pattern.RepeatedSubtreeInFunction do
     Enum.sort_by(issues, & &1.meta.line)
   end
 
+  # `use Ecto.Migration` among the module's own statements.
+  defp migration?({:__block__, _meta, forms}) when is_list(forms), do: Enum.any?(forms, &migration?/1)
+  defp migration?({:use, _meta, [{:__aliases__, _, [:Ecto, :Migration]} | _opts]}), do: true
+  defp migration?(_form), do: false
+
   defp find_duplicates(body, opts) do
     body
     |> collect_subtrees()
@@ -127,11 +161,12 @@ defmodule CredenceRules.Pattern.RepeatedSubtreeInFunction do
     |> Enum.map(fn {hash, occs} ->
       [{node, _r, size} | _] = occs
       ranges = Enum.map(occs, fn {_n, r, _s} -> r end)
-      %{hash: hash, node: node, ranges: ranges, size: size, count: length(occs)}
+      nodes = Enum.map(occs, fn {n, _r, _s} -> n end)
+      %{hash: hash, node: node, nodes: nodes, ranges: ranges, size: size, count: length(occs)}
     end)
     |> reject_boilerplate(opts)
     |> drop_subsumed()
-    |> Enum.map(&build_issue/1)
+    |> Enum.map(&build_issue(&1, opts))
   end
 
   # Some clusters hash alike without being extractable logic:
@@ -144,10 +179,17 @@ defmodule CredenceRules.Pattern.RepeatedSubtreeInFunction do
   #   lines recur all over a healthy codebase; that's how Elixir logs,
   #   not a missing helper.
   #
-  # Both are dropped by default and re-enabled per opt. See
+  # - One function called with different arguments
+  #   (`AstClassify.varied_call?/1`) — the function is the helper.
+  # - An Ecto `fragment("SQL", …)` — sharing it takes a macro.
+  #
+  # The first two are dropped by default and re-enabled per opt. See
   # `CredenceRules.AstClassify`.
   defp reject_boilerplate(clusters, opts) do
-    Enum.reject(clusters, &AstClassify.boilerplate_duplicate?(&1.node, opts))
+    Enum.reject(clusters, fn cluster ->
+      AstClassify.boilerplate_duplicate?(cluster.node, opts) or AstClassify.varied_call?(cluster.nodes) or
+        AstClassify.ecto_fragment?(cluster.node)
+    end)
   end
 
   # Walk the body, collecting {subtree, {first_line, last_line}, node_count}
@@ -217,19 +259,49 @@ defmodule CredenceRules.Pattern.RepeatedSubtreeInFunction do
   defp range_contains?(_, nil), do: false
   defp range_contains?({a_lo, a_hi}, {b_lo, b_hi}), do: a_lo <= b_lo and b_hi <= a_hi
 
-  defp build_issue(%{ranges: ranges, count: count, size: size}) do
+  defp build_issue(%{ranges: ranges, count: count, size: size}, opts) do
     first_line = min_lo(ranges)
 
     %Issue{
       rule: :repeated_subtree_in_function,
       message:
         "Duplicated subtree (#{size} nodes, #{count} occurrences in this " <>
-          "function). Extract a private helper — the duplication is structural " <>
+          "function#{offsets_clause(ranges, first_line)}). Extract a private helper — " <>
+          "the duplication is structural " <>
           "(variable names and literal values ignored), so the helper takes the " <>
           "varying pieces as args.",
-      meta: %{line: first_line, occurrences: count, size: size}
+      meta: %{
+        line: first_line,
+        occurrences: count,
+        size: size,
+        locations: locations(ranges, opts)
+      }
     }
   end
+
+  # Where the other copies start, relative to the reported line, so the
+  # message stays the same when the function moves in the file.
+  defp offsets_clause(_ranges, nil), do: ""
+
+  defp offsets_clause(ranges, first_line) do
+    offsets =
+      for {lo, _hi} <- ranges, lo > first_line, uniq: true, do: lo - first_line
+
+    case Enum.sort(offsets) do
+      [] -> "; the copies share this line"
+      sorted -> "; the other copies start " <> Enum.map_join(sorted, ", ", &"+#{&1}") <> " lines below"
+    end
+  end
+
+  # Every occurrence as `path:first-last`.
+  defp locations(ranges, opts) do
+    path = opts |> Keyword.get(:source_path) |> relative_path()
+
+    for {lo, hi} <- Enum.sort(Enum.reject(ranges, &is_nil/1)), do: "#{path}:#{lo}-#{hi}"
+  end
+
+  defp relative_path(nil), do: "nofile"
+  defp relative_path(path), do: Path.relative_to_cwd(path)
 
   # Single-pass minimum of the `lo` field across a list of {lo, hi}
   # ranges (and nils). Replaces a `reject(nil) |> map(lo) |> min` chain

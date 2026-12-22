@@ -16,6 +16,20 @@ defmodule CredenceRules.Pattern.NoTestWithoutAssertion do
   `assert_receive`, `refute_receive`, `assert_raise`, `assert_called`,
   `catch_exit`, `catch_throw`, `catch_error`.
 
+  A call to a function or macro defined in the same file (`def`,
+  `defp`, `defmacro`, `defmacrop`) whose body asserts counts as an
+  assertion, directly or through another such helper:
+
+      defmacrop same_tokens!(string) do
+        quote do
+          assert :safe_term.string(unquote(string)) == :erl_scan.string(unquote(string))
+        end
+      end
+
+      test "scans like erl_scan" do
+        same_tokens!(~c"{1, 2}.")
+      end
+
   Custom assertion macros (e.g. `assert_response_ok/1`) can be added via
   the `:extra_assertion_macros` option:
 
@@ -43,6 +57,8 @@ defmodule CredenceRules.Pattern.NoTestWithoutAssertion do
   """
 
   use CredenceRules.Rule
+
+  @do_not "Do not add `assert true` or call an empty helper named `assert_*`: the test still checks nothing."
 
   @assertion_macros MapSet.new([
                       :assert,
@@ -74,13 +90,43 @@ defmodule CredenceRules.Pattern.NoTestWithoutAssertion do
     # `test/2` macro (Phoenix.LiveViewTest, custom test-runner DSLs,
     # behaviour declarations) shouldn't be flagged.
     if exunit_file?(ast) do
-      collect_issues(ast, macros)
+      collect_issues(ast, asserting_helpers(ast, macros))
     else
       []
     end
   end
 
   defp exunit_file?(ast), do: CredenceRules.TestModule.exunit_file?(ast)
+
+  # `macros` plus the name of every definition in the file whose body
+  # asserts, repeated until a pass adds no name.
+  defp asserting_helpers(ast, macros) do
+    grown =
+      for {name, body} <- definitions(ast), has_assertion?(body, macros), into: macros, do: name
+
+    if MapSet.size(grown) == MapSet.size(macros), do: macros, else: asserting_helpers(ast, grown)
+  end
+
+  defp definitions(ast) do
+    {_ast, found} =
+      Macro.prewalk(ast, [], fn
+        {kind, _, [head, blocks]} = node, acc
+        when kind in [:def, :defp, :defmacro, :defmacrop] and is_list(blocks) ->
+          case definition_name(head) do
+            nil -> {node, acc}
+            name -> {node, [{name, blocks} | acc]}
+          end
+
+        node, acc ->
+          {node, acc}
+      end)
+
+    found
+  end
+
+  defp definition_name({:when, _, [head, _guard]}), do: definition_name(head)
+  defp definition_name({name, _, args}) when is_atom(name) and is_list(args), do: name
+  defp definition_name(_head), do: nil
 
   defp collect_issues(ast, macros) do
     {_ast, issues} =

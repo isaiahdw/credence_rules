@@ -71,9 +71,14 @@ defmodule CredenceRules.Pattern.MapHasKeyThenGet do
     maps, not the same lookup.
   - `if params[\"id\"], do: load(params[\"id\"])` — truthy-on-bracket
     shape; owned by `truthy_access_reused_in_body`.
+  - `if Map.has_key?(m, k), do: put_in(m[k], v)` — the bracket is the
+    path of a write (`put_in/2`, `update_in/2`, `pop_in/1`,
+    `get_and_update_in/2`), not a second read.
   """
 
   use CredenceRules.Rule
+
+  alias CredenceRules.IfSubject
 
   @severity :medium
   @confidence :medium
@@ -112,44 +117,27 @@ defmodule CredenceRules.Pattern.MapHasKeyThenGet do
     "`if params[\"id\"], do: load(params[\"id\"])` — truthy-on-bracket shape. Owned by `truthy_access_reused_in_body`; this rule scopes to the explicit `Map.has_key?` form."
   ]
 
+  @do_not "Do not swap the condition to `is_map_key/2` or the read to `Map.fetch!/2`: the key is still looked up twice."
+
+  @path_macros [:put_in, :update_in, :pop_in, :get_and_update_in]
+
   @impl true
   def priority, do: 488
 
   @impl true
   def check(ast, _opts) do
-    {_ast, issues} =
-      Macro.prewalk(ast, [], fn
-        # if Map.has_key?(map, key), do: body
-        {:if, meta, [cond, kw]} = node, acc when is_list(kw) ->
-          case extract_has_key(cond) do
-            {:ok, map, key} ->
-              body = Keyword.get(kw, :do)
-              else_body = Keyword.get(kw, :else)
-
-              if body_fetches?(body, map, key) or body_fetches?(else_body, map, key),
-                do: {node, [build_issue(meta, key) | acc]},
-                else: {node, acc}
-
-            :no ->
-              {node, acc}
-          end
-
-        node, acc ->
-          {node, acc}
-      end)
-
-    Enum.reverse(issues)
+    ast
+    |> IfSubject.reread(&extract_has_key/1, &body_fetches?/2)
+    |> Enum.map(fn {meta, {_map, key}} -> build_issue(meta, key) end)
   end
 
   # Map.has_key?(map, key) — exact Map module
   defp extract_has_key({{:., _, [{:__aliases__, _, [:Map]}, :has_key?]}, _, [map, key]}),
-    do: {:ok, map, key}
+    do: {:ok, {map, key}}
 
   defp extract_has_key(_), do: :no
 
-  defp body_fetches?(nil, _map, _key), do: false
-
-  defp body_fetches?(body, map, key) do
+  defp body_fetches?(body, {map, key}) do
     normalized_map = normalize(map)
     normalized_key = normalize(key)
 
@@ -157,6 +145,10 @@ defmodule CredenceRules.Pattern.MapHasKeyThenGet do
       Macro.prewalk(body, false, fn
         _node, true ->
           {[], true}
+
+        # put_in(<map>[<key>], value): the first argument is a path.
+        {fun, _, [_path | rest]}, _ when fun in @path_macros and length(rest) <= 1 ->
+          {rest, false}
 
         # Map.get(<map>, <key>, _?)
         {{:., _, [{:__aliases__, _, [:Map]}, :get]}, _, [m, k | _]} = node, _ ->

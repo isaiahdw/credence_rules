@@ -25,6 +25,15 @@ defmodule CredenceRules.Pattern.RescueCatchAll do
 
   Forms that pin to a type list are not flagged.
 
+  Both places a `rescue` can appear are read: a `try do … rescue … end`
+  block, and a function-level rescue —
+
+      def parse(input) do
+        decode!(input)
+      rescue
+        _ -> nil
+      end
+
   ## Converting an exception to a value is not swallowing it
 
   A bare-var rescue whose body *uses* the bound variable is not
@@ -44,6 +53,15 @@ defmodule CredenceRules.Pattern.RescueCatchAll do
 
   `reraise error, __STACKTRACE__` counts as using it, so re-raising
   arms stay clear too.
+
+  ## Test code is not flagged
+
+  A file under a `test` directory, a `*_test.exs` file, and a module
+  that uses `ExUnit.Case` or `ExUnit.CaseTemplate` are skipped. No
+  supervisor watches test code, and its catch-alls are the point of the
+  helper: a retry until an assertion passes, a log handler that must
+  not raise into the code under test, a property that asserts input
+  tolerance.
 
   ## Bad
 
@@ -72,13 +90,22 @@ defmodule CredenceRules.Pattern.RescueCatchAll do
 
   use CredenceRules.Rule
 
-  alias CredenceRules.AstKeyword
+  @supersedes [:try_rescue_with_safe_alternative]
+
+  @do_not "Do not mention the binding in a no-op (`_ = e`) or switch to `catch _, _`: every exception is still swallowed."
+
+  alias CredenceRules.{AstKeyword, TestPath}
 
   @impl true
   def priority, do: 360
 
   @impl true
-  def check(ast, _opts) do
+  def check(ast, opts) do
+    if TestPath.test_file?(opts), do: [], else: ast |> discarding_arms() |> Enum.reverse()
+  end
+
+  # The issues of every discarding catch-all arm, last first.
+  defp discarding_arms(ast) do
     {_ast, issues} =
       Macro.prewalk(ast, [], fn
         # Skip ExUnit case modules — property tests and "verify no
@@ -102,11 +129,16 @@ defmodule CredenceRules.Pattern.RescueCatchAll do
         {:try, _meta, [clauses]} = node, acc when is_list(clauses) ->
           {node, scan_clauses(clauses) ++ acc}
 
+        # `def f(x) do … rescue … end` — the function body is the `try`.
+        {kind, _meta, [_head, clauses]} = node, acc
+        when kind in [:def, :defp, :defmacro, :defmacrop] and is_list(clauses) ->
+          {node, scan_clauses(clauses) ++ acc}
+
         node, acc ->
           {node, acc}
       end)
 
-    Enum.reverse(issues)
+    issues
   end
 
   defp exunit_case?(body) do
@@ -127,8 +159,8 @@ defmodule CredenceRules.Pattern.RescueCatchAll do
 
   defp scan_clauses(clauses) do
     case AstKeyword.get(clauses, :rescue) do
-      nil -> []
       arms when is_list(arms) -> Enum.flat_map(arms, &scan_arm/1)
+      _ -> []
     end
   end
 

@@ -48,6 +48,7 @@ defmodule Mix.Tasks.Credence.Check.Analyser do
   """
 
   alias CredenceRules.Finding
+  alias CredenceRules.SuppressionHygiene
   alias Credence.Issue
 
   @type issue :: %{
@@ -103,37 +104,56 @@ defmodule Mix.Tasks.Credence.Check.Analyser do
       allowed_modules: Application.get_env(:credence_rules, :allowed_modules, [])
     ]
 
-    issues =
-      case Credence.Syntax.analyze(source, global_opts) do
-        [] ->
-          # Built-in Credence rules — all share the same global opts.
-          # `Credence.Pattern.analyze/2` doesn't expose per-rule opts,
-          # and tuning upstream rules isn't this project's concern.
-          builtin = Credence.Pattern.analyze(source, global_opts)
+    case Credence.Syntax.analyze(source, global_opts) do
+      [] ->
+        # Built-in Credence rules — all share the same global opts.
+        # `Credence.Pattern.analyze/2` doesn't expose per-rule opts,
+        # and tuning upstream rules isn't this project's concern.
+        builtin = Credence.Pattern.analyze(source, global_opts)
 
-          # Our custom rules: parse once, then call each rule with its
-          # own merged opts. Lets project authors tune any rule via
-          # `:rule_opts` in Application env.
-          custom = analyse_custom_rules(source, global_opts, cli_opts)
+        # Our custom rules: parse once, then call each rule with its
+        # own merged opts. Lets project authors tune any rule via
+        # `:rule_opts` in Application env.
+        custom = analyse_custom_rules(source, global_opts, cli_opts, builtin)
+        maps = Enum.map(builtin ++ custom, &to_issue_map/1)
 
-          builtin ++ custom
+        suppress(maps, source) ++
+          SuppressionHygiene.per_file(maps, source, SuppressionHygiene.catalog(global_opts))
 
-        syntax_issues ->
-          syntax_issues
-      end
-
-    issues
-    |> Enum.map(&to_issue_map/1)
-    |> suppress(source)
+      # No rule ran, so no directive can be judged unused.
+      syntax_issues ->
+        syntax_issues |> Enum.map(&to_issue_map/1) |> suppress(source)
+    end
   end
 
   # Apply inline `# credence:<rule>` suppressions. Findings covered by a
   # directive are dropped; each reasonless directive becomes a
   # `credence_suppression_without_reason` finding (exceptions must be
   # justified). See `CredenceRules.Suppression`.
+  #
+  # A directive naming one of our rules also covers the upstream rule
+  # that reports the defect in its place (`@upstream_equivalents`).
   defp suppress(maps, source) do
     {kept, reasonless} = CredenceRules.Suppression.filter(maps, source)
+    yielding = yielding_rules()
+
+    kept =
+      Enum.reject(kept, fn finding ->
+        yielding
+        |> Map.get(finding.rule, [])
+        |> Enum.any?(&match?({[], _}, CredenceRules.Suppression.filter([%{finding | rule: &1}], source)))
+      end)
+
     kept ++ Enum.map(reasonless, &reasonless_suppression_issue/1)
+  end
+
+  # `%{upstream_rule => [our rules that yield to it]}`.
+  defp yielding_rules do
+    for rule <- CredenceRules.rules(),
+        upstream <- maybe_call(rule, :upstream_equivalents) || [],
+        reduce: %{} do
+      acc -> Map.update(acc, upstream, [CredenceRules.rule_atom(rule)], &[CredenceRules.rule_atom(rule) | &1])
+    end
   end
 
   defp reasonless_suppression_issue(%{line: line, rules: rules, scope: scope}) do
@@ -154,10 +174,16 @@ defmodule Mix.Tasks.Credence.Check.Analyser do
     }
   end
 
-  defp analyse_custom_rules(source, global_opts, cli_opts) do
+  defp analyse_custom_rules(source, global_opts, cli_opts, builtin) do
+    upstream_hits = MapSet.new(builtin, &{&1.rule, issue_line(&1)})
+
     case Sourceror.parse_string(source) do
-      {:ok, ast} ->
-        Enum.flat_map(CredenceRules.rules(), fn rule ->
+      {:ok, sourceror_ast} ->
+        # Rules match the plain-AST shape; see `CredenceRules.SourcerorAst`.
+        ast = CredenceRules.SourcerorAst.unwrap_literals(sourceror_ast)
+
+        CredenceRules.rules()
+        |> Enum.map(fn rule ->
           # Precedence (last-wins): global → rule_opts → cli_opts.
           # CLI flag always wins, so `mix credence.check
           # --graph-source beam` reaches every rule even if its
@@ -172,9 +198,10 @@ defmodule Mix.Tasks.Credence.Check.Analyser do
           #
           #     rule_opts: %{some_rule: [exclude_paths: ["lib/gen/"]]}
           if CredenceRules.PathExclusion.excluded?(opts),
-            do: [],
-            else: rule.check(ast, opts)
+            do: {rule, []},
+            else: {rule, ast |> rule.check(opts) |> drop_upstream_duplicates(rule, upstream_hits)}
         end)
+        |> drop_superseded()
 
       {:error, _reason} ->
         # Syntax phase would have caught a parse error; if Sourceror
@@ -182,6 +209,49 @@ defmodule Mix.Tasks.Credence.Check.Analyser do
         # parse_files_for_cross_file). Built-in Credence already
         # reported anything actionable.
         []
+    end
+  end
+
+  # A rule that declares `@upstream_equivalents` yields to those upstream
+  # rules line by line: where one of them already reported the line, the
+  # defect is reported once, under the upstream name. A finding with
+  # `meta.last_line` covers every line through it, for an upstream rule
+  # that reports a line inside the same expression.
+  defp drop_upstream_duplicates(issues, rule, upstream_hits) do
+    case maybe_call(rule, :upstream_equivalents) || [] do
+      [] ->
+        issues
+
+      equivalents ->
+        Enum.reject(issues, fn issue ->
+          Enum.any?(issue_lines(issue), fn line ->
+            Enum.any?(equivalents, &MapSet.member?(upstream_hits, {&1, line}))
+          end)
+        end)
+    end
+  end
+
+  # A rule that declares `@supersedes` replaces the named rules line by
+  # line: where it reports a line, their findings on that line go.
+  defp drop_superseded(results) do
+    superseded =
+      for {rule, issues} <- results,
+          general <- maybe_call(rule, :supersedes) || [],
+          issue <- issues,
+          into: MapSet.new(),
+          do: {general, issue_line(issue)}
+
+    results
+    |> Enum.flat_map(fn {_rule, issues} -> issues end)
+    |> Enum.reject(&MapSet.member?(superseded, {&1.rule, issue_line(&1)}))
+  end
+
+  defp issue_line(%Issue{meta: meta}), do: Map.get(meta || %{}, :line)
+
+  defp issue_lines(%Issue{meta: meta} = issue) do
+    case {issue_line(issue), Map.get(meta || %{}, :last_line)} do
+      {first, last} when is_integer(first) and is_integer(last) and last >= first -> first..last
+      {first, _last} -> [first]
     end
   end
 
@@ -196,8 +266,8 @@ defmodule Mix.Tasks.Credence.Check.Analyser do
       rule: rule,
       line: Map.get(meta, :line),
       message: normalized,
-      severity: severity_for(rule),
-      confidence: confidence_for(rule),
+      severity: Finding.severity(rule),
+      confidence: Finding.confidence(rule),
       # Preserve :meta so the fingerprint can include distinguishing
       # structured fields (cycle members, target module, cluster id)
       # that may be more stable than the prose message.
@@ -207,41 +277,6 @@ defmodule Mix.Tasks.Credence.Check.Analyser do
       # the path is known.
       fingerprint: nil
     }
-  end
-
-  # Resolve a rule's severity: per-rule module attribute first, then
-  # category-derived default. The Credence built-in rules don't have
-  # a severity/0 function — they fall through to the category default.
-  defp severity_for(rule_atom) do
-    case rule_module(rule_atom) do
-      nil ->
-        Finding.severity_for(rule_atom)
-
-      module ->
-        case maybe_call(module, :severity) do
-          nil -> Finding.severity_for(rule_atom)
-          level -> level
-        end
-    end
-  end
-
-  defp confidence_for(rule_atom) do
-    case rule_module(rule_atom) do
-      nil ->
-        Finding.confidence_for(rule_atom)
-
-      module ->
-        case maybe_call(module, :confidence) do
-          nil -> Finding.confidence_for(rule_atom)
-          level -> level
-        end
-    end
-  end
-
-  defp rule_module(rule_atom) do
-    Enum.find(CredenceRules.rules(), fn mod ->
-      CredenceRules.rule_atom(mod) == rule_atom
-    end)
   end
 
   defp maybe_call(module, fun) do

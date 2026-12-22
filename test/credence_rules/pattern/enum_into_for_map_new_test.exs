@@ -62,15 +62,15 @@ defmodule CredenceRules.Pattern.EnumIntoForMapNewTest do
   end
 
   describe "check/2 — not flagged" do
-    test "ignores `Enum.map(...) |> Enum.into(%{})` (map_into_literal owns this)" do
+    test "ignores `Enum.map(...) |> Enum.into(%{})` (upstream prefer_map_new owns this)" do
       assert [] = analyze("users |> Enum.map(fn u -> {u.id, u} end) |> Enum.into(%{})")
     end
 
-    test "ignores `Enum.into(Enum.map(...), %{})` (map_into_literal owns this)" do
+    test "ignores `Enum.into(Enum.map(...), %{})` (upstream prefer_map_new owns this)" do
       assert [] = analyze("Enum.into(Enum.map(users, fn u -> {u.id, u} end), %{})")
     end
 
-    test "ignores `... |> Enum.map(...) |> Enum.into(%{})` deeper chain (map_into_literal)" do
+    test "ignores `... |> Enum.map(...) |> Enum.into(%{})` deeper chain (upstream prefer_map_new)" do
       assert [] = analyze("a |> b() |> Enum.map(fn u -> {u.id, u} end) |> Enum.into(%{})")
     end
 

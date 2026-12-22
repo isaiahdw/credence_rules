@@ -8,6 +8,46 @@ defmodule CredenceRules.Pattern.WithIdentityElseTest do
     WithIdentityElse.check(ast, source: source)
   end
 
+  describe "check/2 — projections and exhaustiveness" do
+    test "ignores map patterns, which drop the other keys" do
+      source = ~S"""
+      with {:ok, a} <- f() do
+        a
+      else
+        %{a: a} -> %{a: a}
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+
+    test "notes the WithClauseError difference without a catch-all clause" do
+      source = ~S"""
+      with {:ok, a} <- f() do
+        a
+      else
+        {:error, e} -> {:error, e}
+      end
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.message =~ "WithClauseError"
+    end
+
+    test "omits the note when a catch-all clause is present" do
+      source = ~S"""
+      with {:ok, a} <- f() do
+        a
+      else
+        other -> other
+      end
+      """
+
+      assert [issue] = analyze(source)
+      refute issue.message =~ "WithClauseError"
+    end
+  end
+
   describe "check/2 — flagged" do
     test "flags `else {:error, e} -> {:error, e}` identity arm" do
       source = ~S"""

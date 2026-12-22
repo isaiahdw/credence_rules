@@ -26,6 +26,20 @@ defmodule CredenceRules.Pattern.SortThenTakeFirst do
   `min_by`/`max_by` for `sort_by`; the direction (`min` vs `max`)
   depends on the sort order and which end you take.
 
+  ## Note on ties
+
+  The two forms can pick different elements when several compare
+  equal. `Enum.sort/1` is stable, so the last element of the sorted
+  list is the *last* of the equal maxima, while `Enum.max/1` returns
+  the *first*:
+
+      Enum.sort([1, 1.0]) |> List.last()   #=> 1.0
+      Enum.max([1, 1.0])                   #=> 1
+
+  The same holds for `Enum.sort_by/2 |> List.last()` against
+  `Enum.max_by/2`. Taking the first element (`hd`, `List.first`)
+  agrees with `Enum.min/1` and `Enum.min_by/2`.
+
   ## Why advisory
 
   For tiny collections the difference is negligible, and if you need
@@ -39,6 +53,8 @@ defmodule CredenceRules.Pattern.SortThenTakeFirst do
 
   @severity :low
   @confidence :medium
+
+  @do_not "Do not bind the sorted list to a variable first or take the element with `Enum.at/2` or `Enum.take/2`: the whole collection is still sorted for one element."
 
   @impl true
   def check(ast, _opts) do

@@ -36,6 +36,8 @@ defmodule CredenceRules.Pattern.ReraiseWithoutStacktrace do
 
   use CredenceRules.Rule
 
+  @do_not "Do not pass the empty list through a variable or switch to `raise e`: the original stack trace is still lost."
+
   @impl true
   def priority, do: 700
 

@@ -56,6 +56,8 @@ defmodule CredenceRules.Pattern.NoTodoOrRoadmapComment do
 
   use CredenceRules.Rule
 
+  @do_not "Do not reword the marker (`# NOTE: later ...`, `# Pending:`) or move it into a `@doc`: the unfinished work is still tracked only in the source."
+
   @patterns [
     {~r/^\s*todo\b/i, "TODO"},
     {~r/^\s*fixme\b/i, "FIXME"},

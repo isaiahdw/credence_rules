@@ -44,6 +44,7 @@ defmodule CredenceRules.Category do
       :sleep_in_genserver_callback,
       :task_await_in_genserver_callback,
       :task_supervisor_without_down_handling,
+      :unnamed_registry_or_dynamic_supervisor,
       :unsupervised_spawn
     ],
     safety: [
@@ -53,6 +54,11 @@ defmodule CredenceRules.Category do
       :binary_to_term_without_safe,
       :dual_key_access,
       :empty_map_pattern_as_shape_claim,
+      :failure_as_success,
+      :false_success_error,
+      :function_level_else,
+      :jason_decode_atom_keys,
+      :missing_external_resource,
       :mix_shell_outside_mix_task,
       :non_assertive_map_access,
       :path_expand_priv,
@@ -61,6 +67,8 @@ defmodule CredenceRules.Category do
       :rescue_catch_all,
       :rescue_without_reraise,
       :string_to_atom_unsafe,
+      :struct_modified_before_changeset,
+      :stub_function,
       :tagged_tuple_elem_access,
       :truthy_guard_non_boolean,
       :try_rescue_with_safe_alternative,
@@ -68,16 +76,25 @@ defmodule CredenceRules.Category do
       :useless_try
     ],
     test_quality: [
+      :assert_element_never_fails,
       :assert_enum_all,
       :assert_match_question,
+      :conditional_assertion,
       :no_test_without_assertion,
       :no_trivially_truthy_assertion,
       :process_sleep_in_test,
       :real_external_client_in_test,
-      :vague_test_name
+      :rescue_swallow_in_test,
+      :test_name_body_mismatch,
+      :vacuous_test,
+      :vague_test_name,
+      :weak_type_assertion
     ],
     documentation: [
       :boilerplate_doc_params,
+      :credence_suppression_added,
+      :credence_suppression_unknown_rule,
+      :credence_suppression_unused,
       :credence_suppression_without_reason,
       :doc_false_on_public_function,
       :io_inspect_in_lib,
@@ -85,6 +102,7 @@ defmodule CredenceRules.Category do
       :narrator_doc,
       :no_todo_or_roadmap_comment,
       :obvious_comment,
+      :placeholder_elision_comment,
       :spec_returns_any,
       :stale_reference_comment,
       :step_comment
@@ -96,6 +114,7 @@ defmodule CredenceRules.Category do
     ],
     dry: [
       :cross_file_duplicate_block,
+      :cross_file_near_duplicate,
       :repeated_case_arm_body,
       :repeated_subtree_in_function,
       :repeated_subtree_in_module,
@@ -110,6 +129,7 @@ defmodule CredenceRules.Category do
       :iosp_normalizer_side_effects,
       :iosp_predicate_side_effects,
       :large_defstruct,
+      :layer_violation,
       :liveview_db_calls_outside_mount,
       :liveview_query_in_mount,
       :logger_call_in_mix_task,
@@ -119,7 +139,8 @@ defmodule CredenceRules.Category do
       :no_internal_module_crossing,
       :option_branched_function,
       :oversized_message_handler_module,
-      :schema_with_business_logic
+      :schema_with_business_logic,
+      :unguarded_subscribe_in_mount
     ]
   }
 
@@ -143,6 +164,10 @@ defmodule CredenceRules.Category do
   @doc "Returns the ordered list of category atoms used for the score breakdown."
   @spec all() :: [atom()]
   def all, do: @order
+
+  @doc "Every rule atom that has an explicit category."
+  @spec rules() :: [atom()]
+  def rules, do: Map.keys(@lookup)
 
   @doc """
   Returns the category atom for a rule. Rules without an explicit

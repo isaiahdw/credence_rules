@@ -1,6 +1,6 @@
 defmodule CredenceRules.Pattern.ModuleWithManyUseStatements do
   @moduledoc """
-  SRP rule: a `defmodule` with four or more `use Foo` statements is
+  SRP rule: a `defmodule` with five or more `use Foo` statements is
   the LLM "kitchen sink" tell — pull in everything and hope something
   sticks.
 
@@ -20,7 +20,7 @@ defmodule CredenceRules.Pattern.ModuleWithManyUseStatements do
         use PowResetPassword.Ecto.Schema
       end
 
-  Six `use`s, six possible callback contracts, six possible
+  Five `use`s, five possible callback contracts, five possible
   conflicting `__schema__/1` injections.
 
   ## Good — narrow the surface
@@ -32,13 +32,14 @@ defmodule CredenceRules.Pattern.ModuleWithManyUseStatements do
   ## Detection
 
   Counts top-level `use Foo` / `use Foo, opts` calls in the
-  `defmodule` body. Threshold defaults to 4, configurable via
+  `defmodule` body. Threshold defaults to 5, configurable via
   `:max_uses` opt.
 
-  Phoenix's canonical scaffold (`use Phoenix.LiveView`, `use
-  Phoenix.Component`, `use MyAppWeb, :live_view`) regularly has 2-3
-  `use`s by design. The default threshold of 4 sits above the
-  Phoenix baseline.
+  A Phoenix function-component module written without the app's
+  `use MyAppWeb, :component` entry point stacks four `use`s by
+  design: `Phoenix.Component`, an HTML helper library, the app's
+  shared helpers and `Phoenix.VerifiedRoutes`. The default threshold
+  of 5 sits above that stack.
 
   ## Why advisory
 
@@ -51,7 +52,7 @@ defmodule CredenceRules.Pattern.ModuleWithManyUseStatements do
 
   alias CredenceRules.AstKeyword
 
-  @default_max 4
+  @default_max 5
 
   @impl true
   def priority, do: 420

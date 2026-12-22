@@ -63,6 +63,12 @@ defmodule CredenceRules.Pattern.MapHasKeyThenGetTest do
       assert [] = analyze(source)
     end
 
+    test "bracket is the path of a write" do
+      assert [] = analyze(~S"if Map.has_key?(revisions, id), do: put_in(revisions[id], current)")
+      assert [] = analyze(~S"if Map.has_key?(counts, id), do: update_in(counts[id], &(&1 + 1))")
+      assert [_] = analyze(~S"if Map.has_key?(m, id), do: put_in(other[:last], m[id])")
+    end
+
     test "case used directly" do
       source = ~S"""
       case params do

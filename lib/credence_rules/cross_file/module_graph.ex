@@ -5,7 +5,8 @@
 defmodule CredenceRules.CrossFile.ModuleGraph do
   @moduledoc """
   Shared module dependency graph builder for cross-file coupling
-  rules (`CircularDependency`, `ModuleInstability`, `HubModule`).
+  rules (`CircularDependency`, `ModuleInstability`, `HubModule`,
+  `LayerViolation`).
 
   Walks every file's AST, extracts the defining module plus every
   module it references, and produces a directed graph plus reverse
@@ -29,6 +30,12 @@ defmodule CredenceRules.CrossFile.ModuleGraph do
   typespecs (`@spec foo() :: Foo.t()`) all share. Self-references
   (a module referencing itself) are filtered out.
 
+  A reference whose first segment is the short name of an `alias` in
+  the same file is expanded against that alias: after
+  `alias MyAppWeb.Xml`, `Xml.Sitemap.document()` is a reference to
+  `MyAppWeb.Xml.Sitemap`. `alias Foo.Bar, as: B` and the grouped form
+  `alias Foo.{Bar, Baz}` are expanded the same way.
+
   ## Build cost
 
   O(total AST nodes across files). Built once per `mix credence.check`
@@ -45,6 +52,8 @@ defmodule CredenceRules.CrossFile.ModuleGraph do
           reverse: edges(),
           module_to_file: %{module_name() => Path.t()}
         }
+
+  alias CredenceRules.AstKeyword
 
   defstruct modules: MapSet.new(),
             forward: %{},
@@ -83,6 +92,100 @@ defmodule CredenceRules.CrossFile.ModuleGraph do
       reverse: reverse,
       module_to_file: file_modules
     }
+  end
+
+  @association_macros [:belongs_to, :has_one, :has_many, :many_to_many, :embeds_one, :embeds_many]
+  @schema_macros [:schema, :typed_schema, :embedded_schema, :typed_embedded_schema]
+
+  @doc """
+  The modules a file's code uses, as dotted names with every `alias`
+  expanded (`Bar` after `alias Foo.Bar` is `Foo.Bar`).
+
+  Narrower than the references `build/1` turns into edges. Two kinds
+  of mention are left out:
+
+  - an `alias` declaration — it names a module without using it; the
+    uses of the short name are what count,
+  - the arguments of an Ecto association (`belongs_to`, `has_one`,
+    `has_many`, `many_to_many`, `embeds_one`, `embeds_many`) inside a
+    `schema` / `embedded_schema` block — a relation between two tables,
+    resolved at runtime, that calls nothing in the other module.
+  """
+  @spec code_references(Macro.t()) :: [module_name()]
+  def code_references(ast) do
+    aliases = collect_aliases(ast)
+
+    ast
+    |> used_names(false)
+    |> Enum.map(&expand_alias(&1, aliases))
+    |> Enum.uniq()
+    |> Enum.sort()
+  end
+
+  # Names used under `ast`. `in_schema?` is true inside a schema block,
+  # where association arguments are skipped. The sentinel atoms stop
+  # `Macro.prewalk` from descending into a node handled here.
+  defp used_names(ast, in_schema?) do
+    {_ast, names} =
+      Macro.prewalk(ast, [], fn
+        {:alias, _, args}, acc when is_list(args) ->
+          {:alias_declaration, acc}
+
+        {name, _, args}, acc when name in @association_macros and is_list(args) and in_schema? ->
+          {:association, acc}
+
+        {name, _, args}, acc when name in @schema_macros and is_list(args) and not in_schema? ->
+          {:schema_block, used_names(args, true) ++ acc}
+
+        {:__aliases__, _, segments} = node, acc when is_list(segments) ->
+          case module_name(node) do
+            nil -> {node, acc}
+            name -> {node, [name | acc]}
+          end
+
+        node, acc ->
+          {node, acc}
+      end)
+
+    names
+  end
+
+  @doc """
+  The `alias` declarations of a file as `short name => full name`
+  (`"Bar" => "Foo.Bar"` after `alias Foo.Bar`), for `expand/2`.
+  """
+  @spec aliases(Macro.t()) :: %{module_name() => module_name()}
+  def aliases(ast), do: collect_aliases(ast)
+
+  @doc """
+  The dotted name `name` stands for under `aliases`: `Bar` and
+  `Bar.Baz` after `alias Foo.Bar` are `Foo.Bar` and `Foo.Bar.Baz`. A
+  name no alias covers is returned as written.
+  """
+  @spec expand(module_name(), %{module_name() => module_name()}) :: module_name()
+  def expand(name, aliases), do: expand_alias(name, aliases)
+
+  defp expand_alias(name, aliases) do
+    case Map.fetch(aliases, name) do
+      {:ok, full} -> full
+      :error -> resolve_alias(name, aliases)
+    end
+  end
+
+  @doc """
+  The graph with only the edges `keep?` accepts. `keep?` receives the
+  source and the target module of an edge.
+  """
+  @spec keep_edges(t(), (module_name(), module_name() -> boolean())) :: t()
+  def keep_edges(%__MODULE__{forward: forward} = graph, keep?) do
+    forward =
+      Map.new(forward, fn {source, targets} ->
+        {source, targets |> Enum.filter(&keep?.(source, &1)) |> MapSet.new()}
+      end)
+
+    reverse = Enum.reduce(forward, %{}, fn {source, targets}, acc -> add_reverse(acc, source, targets) end)
+
+    %{graph | forward: forward, reverse: reverse}
   end
 
   @doc "Modules that `source` depends on (outgoing edges)."
@@ -218,6 +321,8 @@ defmodule CredenceRules.CrossFile.ModuleGraph do
   defp segment_to_string(_), do: nil
 
   defp collect_references(ast) do
+    aliases = collect_aliases(ast)
+
     {_ast, names} =
       Macro.prewalk(ast, [], fn
         # Grouped-alias form: `alias Foo.Bar.{Baz, Qux}` parses as
@@ -241,7 +346,7 @@ defmodule CredenceRules.CrossFile.ModuleGraph do
         {:__aliases__, _, segments} = node, acc when is_list(segments) ->
           case module_name(node) do
             nil -> {node, acc}
-            name -> {node, [name | acc]}
+            name -> {node, [resolve_alias(name, aliases) | acc]}
           end
 
         node, acc ->
@@ -249,6 +354,49 @@ defmodule CredenceRules.CrossFile.ModuleGraph do
       end)
 
     names |> Enum.uniq() |> Enum.sort()
+  end
+
+  # `short name => full name` for every `alias` in the file. Aliases
+  # are lexically scoped; one map per file is enough for a file that
+  # defines one module.
+  defp collect_aliases(ast) do
+    {_ast, aliases} =
+      Macro.prewalk(ast, %{}, fn
+        {:alias, _, [{{:., _, [{:__aliases__, _, prefix_segs}, :{}]}, _, children} | _]} = node, acc
+        when is_list(prefix_segs) and is_list(children) ->
+          expanded = expand_grouped_alias(prefix_segs, children)
+          {node, Enum.reduce(expanded, acc, &put_alias(&2, &1, nil))}
+
+        {:alias, _, [target]} = node, acc ->
+          {node, put_alias(acc, module_name(target), nil)}
+
+        {:alias, _, [target, opts]} = node, acc when is_list(opts) ->
+          {node, put_alias(acc, module_name(target), module_name(AstKeyword.get(opts, :as)))}
+
+        node, acc ->
+          {node, acc}
+      end)
+
+    aliases
+  end
+
+  defp put_alias(aliases, nil, _as), do: aliases
+
+  defp put_alias(aliases, full, nil),
+    do: put_alias(aliases, full, full |> String.split(".") |> List.last())
+
+  defp put_alias(aliases, full, as), do: Map.put(aliases, as, resolve_alias(full, aliases))
+
+  # `Xml.Sitemap` under `alias MyAppWeb.Xml` → `MyAppWeb.Xml.Sitemap`.
+  # A single-segment name is left alone: the `alias` line itself
+  # already references the full module.
+  defp resolve_alias(name, aliases) do
+    with [first, rest] <- String.split(name, ".", parts: 2),
+         {:ok, full} <- Map.fetch(aliases, first) do
+      full <> "." <> rest
+    else
+      _ -> name
+    end
   end
 
   # `Foo.Bar.{Baz, Qux}` → ["Foo.Bar.Baz", "Foo.Bar.Qux"]. Drops

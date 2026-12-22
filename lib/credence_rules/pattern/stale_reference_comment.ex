@@ -1,7 +1,3 @@
-# credence-file:repeated_subtree_in_module — this module is an AST pattern
-#   matcher whose check/2 + Macro.prewalk + build_issue shape is the Rule
-#   contract itself, so the structural duplication is inherent to the form
-#   rather than a smell
 defmodule CredenceRules.Pattern.StaleReferenceComment do
   @moduledoc """
   Comment rule: flags backward-looking references that decay as the
@@ -59,29 +55,49 @@ defmodule CredenceRules.Pattern.StaleReferenceComment do
   - Explicit PR / pull request references (`PR #34`, `pull request 34`)
   - Issue / ticket references (`issue #32`, `ticket 123`)
   - `see #NN` / `see PR …` / `see issue …` / `see commit …`
-  - `fixed in / for / by`, `broken in / by`, `regression from`,
-    `introduced in / by`, `added for / in / when`
+  - History-trail phrasings:
+    - `regression`, `introduced` or `reverted` followed by `in`, `by`,
+      `from`, `for` or `when`
+    - `fixed`, `broken`, `added` or `removed` followed by `in`, `by`
+      or `from` and then a reference: `#NN`, `PR`, `pull request`,
+      `issue`, `ticket`, `commit`, `version`, `release`, or a version
+      number (`fixed in v0.4`, `removed in 2.0`)
+    - a comment that starts with `added for`, `added in` or
+      `added when`
   - Commit-SHA references (`commit abc123`, 7+ hex chars)
-  - Version markers (`v0.3`, `since v…`, `before v…`, `removed in v…`)
+  - Version markers (`since v…`, `before v…`, `removed in v…`)
   - Past-tense narration:
     - `previously|originally|formerly` followed by a narrative subject
-      (`we|it|this|they|i`) or a narrative past-tense verb (`returned`,
-      `called`, `was`, `handled`, `sent`, `tried`, `used`, `invoked`,
-      `raised`, `threw`, `set`, `cleared`, `received`, `fetched`,
-      `saved`, `loaded`, `computed`, `checked`, `validated`, `matched`,
-      `broke`, `deleted`, `removed`, `wrote`, `added`, `spawned`,
-      `crashed`).
-    - `we|it|this|they|i` followed by `used to` (e.g. *"we used to call
-      Bar.baz/1"*).
+      (`we|it|this|that|they|i`)
+    - `previously|originally|formerly` followed by a narrative
+      past-tense verb (`returned`, `called`, `was`, `handled`, `sent`,
+      `tried`, `used`, `invoked`, `raised`, `threw`, `set`, `cleared`,
+      `received`, `fetched`, `saved`, `loaded`, `computed`, `checked`,
+      `validated`, `matched`, `broke`, `deleted`, `removed`, `wrote`,
+      `added`, `spawned`, `crashed`), unless a determiner (`the`, `a`,
+      `an`, `any`, `all`, `each`, `every`) comes right before it
+    - `we|this|i` followed by `used to` (e.g. *"we used to call
+      Bar.baz/1"*)
     - `used to` followed by a code-action verb (`call`, `invoke`,
       `return`, `raise`, `throw`, `handle`, `do`, `be`, `fire`, `emit`,
       `set`, `clear`, `crash`, `loop`, `spawn`, `allocate`, `free`,
-      `trigger`, `deadlock`, `fail`, `panic`).
+      `trigger`, `deadlock`, `fail`, `panic`)
 
-    Adjectival past-participles describing domain state are NOT flagged
-    — *"previously commissioned device"*, *"previously-authenticated
-    message"*, *"key used to publish udp_pid"* are domain vocabulary,
-    not narration about past code.
+  ## Not flagged
+
+  Prose about what happens at runtime, which uses the same words:
+
+  - *"a page removed from a subdomain"*, *"rows removed by hand"*,
+    *"organizations can only be added by a transfer"* — `removed` /
+    `added` with no reference after it
+  - *"the snapshot is fixed when the socket connects"* — `fixed` as
+    "immutable"
+  - *"the account it used to name"* — `it used to` followed by a verb
+    that is not a code action
+  - *"the previously sent messages"*, *"previously commissioned
+    device"*, *"previously-authenticated message"* — a participle
+    describing a noun
+  - *"key used to publish udp_pid"* — purpose, not history
 
   Advisory tier — `mix credence.check --strict` does not fail on
   these. A code reviewer should still ask "is the reader served by
@@ -90,13 +106,22 @@ defmodule CredenceRules.Pattern.StaleReferenceComment do
 
   use CredenceRules.Rule
 
+  @do_not "Do not prefix the comment with `NOTE:` or reword the reference (`earlier versions`, `(#34)`): it still describes history instead of the code."
+
   @keeper_keywords ~w(TODO FIXME HACK NOTE SAFETY WARN BUG XXX PERF)
 
   @tool_keywords ~w(credo: dialyzer: sobelow: coveralls noinspection elixir-ls ExUnit)
 
-  # Narrative subjects — pronouns that signal someone is talking about
-  # past behaviour of code, not about a state of a domain object.
+  # Pronouns that, after `previously`, signal a statement about what
+  # the code did.
   @narrative_subjects ~w(we it this that they i)
+
+  # Subjects of `used to` that speak for the code or its authors. `it`
+  # and `they` also stand for domain objects ("the account it used to
+  # name"), so those need a code-action verb after `used to`.
+  @used_to_subjects ~w(we this i)
+
+  @references "(#\\d+|pr\\b|pull[\\s\\-]request|issue\\b|ticket\\b|commit\\b|gh-\\d+|version\\b|release\\b|v?\\d+\\.\\d+)"
 
   # Past-tense verbs that describe code behaviour. `previously` +
   # `returned`, or `originally` + `called`, are narration patterns.
@@ -121,8 +146,10 @@ defmodule CredenceRules.Pattern.StaleReferenceComment do
     {~r/\b(pr|pull[\s\-]request)\s*#?\s*\d+\b/i, "PR/pull request reference"},
     {~r/\b(issue|ticket)\s+#?\s*\d+\b/i, "issue/ticket reference"},
     {~r/\bsee\s+(#\d+|pr\b|issue\b|ticket\b|commit\b|gh-\d+)/i, "see-reference"},
-    {~r/\b(fixed|broken|regression|introduced|added|removed|reverted)\s+(in|by|from|for|when)\b/i,
+    {~r/\b(regression|introduced|reverted)\s+(in|by|from|for|when)\b/i, "history-trail reference"},
+    {Regex.compile!("\\b(fixed|broken|added|removed)\\s+(in|by|from)\\s+#{@references}", "i"),
      "history-trail reference"},
+    {~r/^added\s+(for|in|when)\b/i, "history-trail reference"},
     {~r/\bcommit\s+[0-9a-f]{7,40}\b/i, "commit-SHA reference"},
     {~r/\b(since|before|after|removed\s+in|added\s+in|introduced\s+in)\s+v\d+(\.\d+)*/i, "version reference"},
     {Regex.compile!(
@@ -130,11 +157,12 @@ defmodule CredenceRules.Pattern.StaleReferenceComment do
        "i"
      ), "past-tense narration"},
     {Regex.compile!(
-       "\\b(previously|originally|formerly)\\s+(#{Enum.join(@narrative_past_verbs, "|")})\\b",
+       "(?<!\\bthe\\s|\\ba\\s|\\ban\\s|\\bany\\s|\\ball\\s|\\beach\\s|\\bevery\\s)" <>
+         "\\b(previously|originally|formerly)\\s+(#{Enum.join(@narrative_past_verbs, "|")})\\b",
        "i"
      ), "past-tense narration"},
     {Regex.compile!(
-       "\\b(#{Enum.join(@narrative_subjects, "|")})\\s+used\\s+to\\b",
+       "\\b(#{Enum.join(@used_to_subjects, "|")})\\s+used\\s+to\\b",
        "i"
      ), "past-tense narration"},
     {Regex.compile!(

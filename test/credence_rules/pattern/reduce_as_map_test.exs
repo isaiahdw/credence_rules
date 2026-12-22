@@ -86,7 +86,7 @@ defmodule CredenceRules.Pattern.ReduceAsMapTest do
       assert [] = analyze("Enum.map(items, &transform/1)")
     end
 
-    test "ignores reduce with %{} seed (that's reduce_map_put's job)" do
+    test "ignores reduce with %{} seed (upstream no_reduce_for_map_building's job)" do
       source = "Enum.reduce(items, %{}, fn x, acc -> Map.put(acc, x, true) end)"
       assert [] = analyze(source)
     end

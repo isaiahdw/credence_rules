@@ -74,6 +74,12 @@ defmodule CredenceRules.Pattern.FatController do
   router-routable name (router-validation isn't in this rule's
   scope).
 
+  **An `action/2` override widens the action shape.** A controller
+  that defines `def action(conn, _)` dispatches its actions itself,
+  usually with an extra argument
+  (`apply(__MODULE__, action_name(conn), [conn, conn.params, conn.assigns.podcast])`),
+  so in such a controller a public `def` of arity 3 is an action too.
+
   **Private helpers (`defp`) are NOT checked.** A `defp` that calls
   `Repo` directly inside a controller is a real smell, but it's
   caught by other rules (`iosp_predicate_side_effects`,
@@ -83,10 +89,9 @@ defmodule CredenceRules.Pattern.FatController do
 
   ## Why advisory
 
-  Some legitimate controllers expose small public helpers (custom
-  `action/2` overrides, fallback handlers like `def fallback(conn, _),
-  do: ...`). Treat findings as "does this belong in a context?" —
-  not a hard wall.
+  Some legitimate controllers expose small public helpers (a function
+  that takes a conn and sends a response, reused by a plug). Treat
+  findings as "does this belong in a context?" — not a hard wall.
   """
 
   use CredenceRules.Rule
@@ -120,10 +125,11 @@ defmodule CredenceRules.Pattern.FatController do
   """
 
   @carve_outs [
-    "Custom `action/2` overrides — controllers can legitimately define a 2-arity action callback for plug behaviour; if shape matches `(conn, params)` it's accepted as an action.",
-    "Fallback handlers like `def fallback(conn, _), do: ...` — currently flagged. Move to a FallbackController if it's general, otherwise accept the finding.",
+    "Custom `action/2` overrides — a controller that defines `def action(conn, _)` dispatches its own actions; its arity-3 public functions are accepted as actions.",
     "Private helpers (`defp`) are NOT checked — covered by iosp_predicate_side_effects / forbidden_module_dependency."
   ]
+
+  @do_not "Do not pad the function to arity 2 or only flip it to `defp`: the business logic still lives in the controller."
 
   alias CredenceRules.AstKeyword
 
@@ -150,20 +156,27 @@ defmodule CredenceRules.Pattern.FatController do
   defp check_module(body, meta) do
     statements = top_level_statements(body)
 
-    if Enum.any?(statements, &controller_use?/1) do
-      offenders =
-        statements
-        |> Enum.flat_map(&public_def_name_arity/1)
-        |> Enum.reject(&action_shape?/1)
-        |> Enum.map(fn {name, arity} -> "#{name}/#{arity}" end)
+    if Enum.any?(statements, &controller_use?/1),
+      do: statements |> Enum.flat_map(&public_def_name_arity/1) |> report(meta),
+      else: []
+  end
 
-      case offenders do
-        [] -> []
-        names -> [build_issue(meta, names)]
-      end
-    else
-      []
+  defp report(defs, meta) do
+    case non_actions(defs) do
+      [] -> []
+      names -> [build_issue(meta, names)]
     end
+  end
+
+  # The public functions that are not actions, as `name/arity`, once
+  # each. An `action/2` override makes arity 3 an action arity too.
+  defp non_actions(defs) do
+    action_arities = if {:action, 2} in defs, do: [2, 3], else: [2]
+
+    defs
+    |> Enum.reject(fn {_name, arity} -> arity in action_arities end)
+    |> Enum.uniq()
+    |> Enum.map(fn {name, arity} -> "#{name}/#{arity}" end)
   end
 
   defp top_level_statements({:__block__, _, list}), do: list
@@ -207,11 +220,6 @@ defmodule CredenceRules.Pattern.FatController do
 
   defp def_head({name, _meta, nil}) when is_atom(name), do: {name, 0}
   defp def_head(_), do: nil
-
-  # An action is shape-recognised: arity 2. Phoenix controllers route
-  # to `def name(conn, params)`; any other arity is non-action.
-  defp action_shape?({_name, 2}), do: true
-  defp action_shape?(_), do: false
 
   defp build_issue(meta, names) do
     {first_three, rest} = Enum.split(names, 3)

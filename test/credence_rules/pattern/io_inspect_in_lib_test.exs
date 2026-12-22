@@ -3,9 +3,9 @@ defmodule CredenceRules.Pattern.IoInspectInLibTest do
 
   alias CredenceRules.Pattern.IoInspectInLib
 
-  defp analyze(source) do
+  defp analyze(source, opts \\ []) do
     {:ok, ast} = Code.string_to_quoted(source)
-    IoInspectInLib.check(ast, [])
+    IoInspectInLib.check(ast, opts)
   end
 
   describe "check/2 — flagged" do
@@ -27,6 +27,32 @@ defmodule CredenceRules.Pattern.IoInspectInLibTest do
 
     test "does NOT flag IO.write" do
       assert analyze(~S"IO.write(:stderr, msg)") == []
+    end
+  end
+
+  describe "check/2 — test files" do
+    test "does NOT flag a file under test" do
+      assert analyze(~S"IO.inspect(device, value, [])",
+               source_path: "test/my_app/io_proxy_test.exs"
+             ) == []
+
+      assert analyze(~S"IO.inspect(value)", source_path: "test/support/factory.ex") == []
+    end
+
+    test "does NOT flag a module that uses ExUnit.Case" do
+      source = ~S"""
+      defmodule MyApp.ProxyTest do
+        use ExUnit.Case
+
+        test "inspects", do: IO.inspect(:value)
+      end
+      """
+
+      assert analyze(source) == []
+    end
+
+    test "flags the same call under lib" do
+      assert [_] = analyze(~S"IO.inspect(value)", source_path: "lib/my_app/io_proxy.ex")
     end
   end
 end

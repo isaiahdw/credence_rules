@@ -59,7 +59,8 @@ defmodule CredenceRules.Pattern.BooleanCaseOverValueCase do
     - `match?` (already covered by `match_test_then_extract`
       when used in if; this rule covers the `case` form)
     - `Enum.member?` / `Enum.empty?`
-    - Trailing-`?` function calls (boolean by convention)
+    - Any other trailing-`?` function of `Map`, `Keyword`, `Enum`,
+      `List`, `String`, `MapSet` or `Kernel`
   - The clauses are `true -> ...` and `false -> ...` (any order)
 
   ## NOT flagged
@@ -69,6 +70,10 @@ defmodule CredenceRules.Pattern.BooleanCaseOverValueCase do
     against predicates (e.g., `case x do true -> :y; false -> :n end`
     where `x` is a stored boolean — that's correct).
   - `cond` — different smell.
+  - `case` over a predicate of the application's own
+    (`case Clients.authenticate?(client, secret) do`): its arguments
+    have no shape that stands for the answer, so there is no value to
+    match instead.
 
   ## Why advisory
 
@@ -124,12 +129,18 @@ defmodule CredenceRules.Pattern.BooleanCaseOverValueCase do
     "Pattern matching on `true` / `false` in a `with` chain — different shape, not flagged."
   ]
 
+  @do_not "Do not bind the predicate to a variable first or replace the `false` clause with `_`: the code still tests a boolean instead of matching the value."
+
   @boolean_kernel_funs ~w(
     is_atom is_binary is_bitstring is_boolean is_exception
     is_float is_function is_integer is_list is_map
     is_map_key is_nil is_number is_pid is_port is_reference
     is_struct is_tuple
   )a
+
+  # Modules whose `?` functions ask about the shape or contents of a
+  # value that a pattern can match.
+  @predicate_modules [:Map, :Keyword, :Enum, :List, :String, :MapSet, :Kernel]
 
   @impl true
   def priority, do: 492
@@ -155,10 +166,12 @@ defmodule CredenceRules.Pattern.BooleanCaseOverValueCase do
 
   defp predicate_discriminator?({fun, _, _}) when fun in @boolean_kernel_funs, do: true
 
-  defp predicate_discriminator?({{:., _, [_module, fun]}, _, _args}) when is_atom(fun) do
-    # `?` suffix is a boolean convention. Also catches stdlib like
-    # `Map.has_key?`, `Enum.member?`, `Enum.empty?`.
+  defp predicate_discriminator?({{:., _, [{:__aliases__, _, [module]}, fun]}, _, _args})
+       when module in @predicate_modules and is_atom(fun) do
+    # `?` suffix is a boolean convention: `Map.has_key?`,
+    # `Enum.member?`, `Enum.empty?`.
     name = Atom.to_string(fun)
+
     fun in @boolean_kernel_funs or String.ends_with?(name, "?")
   end
 

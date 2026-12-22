@@ -58,11 +58,11 @@ defmodule CredenceRules.Pattern.IospPredicateSideEffectsTest do
       assert [_] = analyze(source)
     end
 
-    test "flags a predicate that calls :ets (Erlang bare atom)" do
+    test "flags a predicate that writes to :ets (Erlang bare atom)" do
       source = ~S"""
       defmodule Cache do
-        def member?(key) do
-          :ets.member(:my_cache, key)
+        def first_seen?(key) do
+          :ets.insert_new(:my_cache, {key, true})
         end
       end
       """
@@ -70,11 +70,11 @@ defmodule CredenceRules.Pattern.IospPredicateSideEffectsTest do
       assert [_] = analyze(source)
     end
 
-    test "flags a predicate that calls :persistent_term" do
+    test "flags a predicate that writes to :persistent_term" do
       source = ~S"""
       defmodule Feature do
-        def enabled?(name) do
-          :persistent_term.get({:feature, name}, false)
+        def enable?(name) do
+          :persistent_term.put({:feature, name}, true)
         end
       end
       """
@@ -217,8 +217,8 @@ defmodule CredenceRules.Pattern.IospPredicateSideEffectsTest do
     test "still flags :ets bare-atom call under Sourceror" do
       source = ~S"""
       defmodule Cache do
-        def member?(key) do
-          :ets.member(:my_cache, key)
+        def claimed?(key) do
+          :ets.update_counter(:my_cache, key, 1) > 1
         end
       end
       """
@@ -438,6 +438,158 @@ defmodule CredenceRules.Pattern.IospPredicateSideEffectsTest do
       """
 
       assert [_] = analyze(source)
+    end
+  end
+
+  describe "check/2 — standard library names and aliases" do
+    test "ignores a project module whose last segment is File" do
+      source = ~S"""
+      defmodule MyAppWeb.FileComponent do
+        alias MyApp.FileSystem
+
+        defp regular?(file, info) do
+          FileSystem.File.dir?(file) == false and info.exists
+        end
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+
+    test "ignores File when the module aliases another File" do
+      source = ~S"""
+      defmodule MyAppWeb.FileComponent do
+        alias MyApp.FileSystem.File
+
+        defp stale?(file), do: File.read(file) == :error
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+
+    test "flags the standard library File, bare or as Elixir.File" do
+      source = ~S"""
+      defmodule MyApp.Cache do
+        defp stale?(path), do: File.read(path) == :error
+        defp empty?(path), do: Elixir.File.read(path) == {:ok, ""}
+      end
+      """
+
+      assert [first, second] = analyze(source)
+      assert first.meta.function == :stale?
+      assert second.meta.function == :empty?
+    end
+  end
+
+  describe "check/2 — filesystem probes" do
+    test "skips a predicate that only asks the filesystem" do
+      source = ~S"""
+      defmodule MyApp.Config do
+        def path?(path), do: File.exists?(path)
+
+        defp writable_dir?(path) do
+          case File.stat(path) do
+            {:ok, %{type: :directory, access: access}} when access in [:read_write, :write] -> true
+            _ -> false
+          end
+        end
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+
+    test "flags a predicate that reads or writes a file" do
+      source = ~S"""
+      defmodule MyApp.Config do
+        def configured?(path), do: File.exists?(path) and File.read!(path) != ""
+      end
+      """
+
+      assert [_] = analyze(source)
+    end
+  end
+
+  describe "check/2 — test code" do
+    test "skips predicates in test files" do
+      source = ~S"""
+      defmodule MyAppWeb.EmailControllerTest do
+        defp verified?(email), do: Repo.get!(Email, email.id).verified
+      end
+      """
+
+      assert [] = analyze(source, source_path: "test/my_app_web/email_controller_test.exs")
+      assert [_] = analyze(source, source_path: "lib/my_app_web/email_controller.ex")
+    end
+  end
+
+  describe "check/2 — clock and in-memory table reads" do
+    test "does NOT flag an ETS lookup compared with the monotonic clock" do
+      source = ~S"""
+      defmodule MyApp.Throttle do
+        defp blocked?(table, key) do
+          case :ets.lookup(table, key) do
+            [{^key, until}] -> until > System.monotonic_time(:millisecond)
+            [] -> false
+          end
+        end
+
+        def cached?(key), do: :ets.member(:cache, key)
+        def configured?(key), do: :persistent_term.get(key, nil) != nil
+      end
+      """
+
+      assert [] = analyze(source)
+      assert [] = analyze_sourceror(source)
+    end
+
+    test "does NOT flag an expiry check against the OS clock" do
+      source = ~S"""
+      defmodule MyApp.Token do
+        defp fresh?({expires_at, _claims}), do: System.os_time(:second) <= expires_at
+        defp fresh?(_entry), do: false
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+
+    test "flags ETS writes, ETS scans and other System calls" do
+      source = ~S"""
+      defmodule MyApp.Throttle do
+        def admitted?(table), do: :ets.update_counter(table, :running, {2, 1}) <= 10
+        def any_stale?(table, now), do: :ets.select(table, [{{:_, :"$1"}, [{:<, :"$1", now}], [true]}]) != []
+        def installed?(tool), do: match?({_, 0}, System.cmd("which", [tool]))
+      end
+      """
+
+      assert [first, second, third] = analyze(source)
+      assert first.meta.function == :admitted?
+      assert second.meta.function == :any_stale?
+      assert third.meta.function == :installed?
+    end
+
+    test "flags a lookup combined with a database read" do
+      source = ~S"""
+      defmodule MyApp.Seats do
+        defp taken?(table, id), do: :ets.member(table, id) or Repo.exists?(seat_query(id))
+      end
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.meta.function == :taken?
+    end
+
+    test "flags a private predicate that wraps Repo.exists? or GenServer.call" do
+      source = ~S"""
+      defmodule MyApp.Invitations do
+        defp pending?(email), do: Repo.exists?(pending_query(email))
+        def connected?(pid), do: GenServer.call(pid, :connected?)
+      end
+      """
+
+      assert [_, _] = analyze(source)
     end
   end
 end

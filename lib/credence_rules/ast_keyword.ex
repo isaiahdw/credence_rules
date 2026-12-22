@@ -15,15 +15,14 @@ defmodule CredenceRules.AstKeyword do
       ]}
 
   `Keyword.has_key?(kw, :rescue)` on that list returns `false` because
-  the key is `{:__block__, _, [:rescue]}`, not `:rescue`. The check
-  task uses `Sourceror.parse_string/1` (per `Credence.Pattern.analyze/2`),
-  so any rule that uses bare-atom keyword lookups on AST nodes silently
-  misclassifies every match.
+  the key is `{:__block__, _, [:rescue]}`, not `:rescue`.
 
   These helpers unwrap Sourceror's block wrapper before comparing, so
-  rules work whether the AST came from `Code.string_to_quoted/1` (bare
-  atoms — what tests use) or `Sourceror.parse_string/1` (wrapped keys
-  — what production uses).
+  a lookup works whether the AST came from `Code.string_to_quoted/1`
+  (bare atoms) or `Sourceror.parse_string/1` (wrapped keys). The
+  cross-file phase of `mix credence.check` hands rules a raw Sourceror
+  AST; the per-file phase unwraps literals first (see
+  `CredenceRules.SourcerorAst`).
 
   Use these for keyword lists **in the AST** (the body of a `try`,
   `with`, `if`, `case`, `defdelegate` options, etc.). Do NOT use them

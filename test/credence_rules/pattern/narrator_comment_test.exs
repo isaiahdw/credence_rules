@@ -85,6 +85,18 @@ defmodule CredenceRules.Pattern.NarratorCommentTest do
       assert [] = analyze("# We need this because of the rate limit (not first-person narrator)")
     end
 
+    test "ignores a sentence inside a comment paragraph" do
+      source = """
+      # For a while a migration converted this to the new table.
+      # Now we just delete the old entries. Someone who upgrades
+      # from an old version adds their file systems again.
+      :ok
+      """
+
+      assert [] = analyze(source)
+      assert [%{meta: %{line: 2}}] = analyze("user = nil\n# Now we just delete the old entries.\n:ok")
+    end
+
     test "ignores comments above the length limit" do
       long = String.duplicate("x", 100)
       assert [] = analyze("# Here we #{long}\n:ok")

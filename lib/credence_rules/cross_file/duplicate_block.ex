@@ -1,48 +1,62 @@
-# credence-file:repeated_subtree_in_module — this module is an AST pattern
-#   matcher whose check/2 + Macro.prewalk + build_issue shape is the Rule
-#   contract itself, so the structural duplication is inherent to the form
-#   rather than a smell
 defmodule CredenceRules.CrossFile.DuplicateBlock do
   @moduledoc """
-  DRY rule: sliding-window AST-subtree hash across **all scanned
-  files**. The cross-file equivalent of
-  `CredenceRules.Pattern.RepeatedSubtreeInModule` — same
-  canonical form (variables normalised, literals normalised, atoms
-  preserved), but the cluster spans the whole project.
-
-  Inspired by [kiron0/dry](https://github.com/kiron0/dry) (VS Code
-  extension for JS/TS duplicate detection) but at the AST level:
-  immune to whitespace and comment differences, and aware of Elixir
-  syntax shapes.
+  DRY rule: the same normalised code appearing in two or more scanned
+  files. The cross-file equivalent of
+  `CredenceRules.Pattern.RepeatedSubtreeInModule` — same canonical
+  form (see `CredenceRules.AstNormalize`), but the cluster spans the
+  whole project.
 
   ## Detection
 
-  For each file, walk every AST node. For each subtree above the
-  size threshold, compute a canonical hash. Group occurrences by
-  hash. Flag clusters that:
+  Each file is broken into fragments by
+  `CredenceRules.AstFragments.collect/2`:
 
-  - Have ≥ 2 occurrences across ≥ 2 distinct files
-    (within-file duplicates are the
-    `repeated_subtree_in_function` / `repeated_subtree_in_module`
-    rules' domain), AND
-  - The largest occurrence is at least `:min_nodes` AST nodes (default
-    20 — tuned higher than the in-module rule's 16, because cross-file
-    extraction has a higher activation energy than module-local).
+  - every AST subtree,
+  - every multi-clause function, all clauses as one unit — so a
+    function made of short clauses is compared whole,
+  - every run of adjacent sibling forms up to `:max_window` long
+    (default 4) — so a copied sequence of short statements or
+    definitions is compared as a sequence.
+
+  Fragments of at least `:min_nodes` AST nodes (default 20 — above the
+  in-module rule's 16, because cross-file extraction has a higher
+  activation energy than module-local) are grouped by canonical hash.
+  A cluster is flagged when it has occurrences in two or more distinct
+  files; within-file duplicates are the domain of
+  `repeated_subtree_in_function` / `repeated_subtree_in_module`.
 
   Each cluster emits **one** finding, attached to the
-  lexicographically-smallest file path (any occurrence's file would
-  be fair; smallest-path keeps the report stable across runs). The
-  message names every file the cluster appears in, so reviewers can
-  navigate without re-running the analysis.
+  lexicographically-smallest file path, so the report is stable across
+  runs. The message names every file the cluster appears in.
 
   ## Subsumption
 
-  When a parent cluster's hash collides AND a child's does (a 20-line
-  paragraph duplicated in three files contains sub-paragraphs that
-  also duplicate), only the largest enclosing cluster reports. Same
-  approach as the in-module rule: a cluster is dropped if every
-  occurrence's line range is contained inside a larger cluster's
-  occurrence ranges.
+  Only the largest enclosing cluster reports. A cluster is dropped when
+  every one of its occurrences lies inside an occurrence of a larger
+  kept cluster, so a duplicated function does not also report its
+  body, and a duplicated run of statements does not also report each
+  statement. A duplicated run longer than `:max_window` reports once,
+  as its largest window. See
+  `CredenceRules.AstFragments.drop_subsumed/1`.
+
+  ## A call written twice is not a block
+
+  A cluster reports when one of its copies spans at least `:min_lines`
+  lines (default 3) or it has at least 30 nodes. Below that the shared
+  code is a single call statement, or a one-line wrapper and its
+  `@spec`: there is no body to move into a shared function. See
+  `CredenceRules.AstFragments.reportable_size?/2`.
+
+  ## Test-only clusters need a larger block
+
+  Tests repeat their arrange and assert lines on purpose: a test reads
+  top to bottom without chasing helpers. A cluster whose every
+  occurrence is in a `*_test.exs` file is flagged only at
+  `:min_test_nodes` AST nodes or more (default 60), which leaves out
+  a repeated assertion, a request pipeline, or a couple of fixture
+  lines and keeps a copied block of setup. A cluster with any
+  occurrence outside a `*_test.exs` file — `lib/`, or support code
+  such as case templates under `test/support/` — uses `:min_nodes`.
 
   ## Language idioms aren't duplication
 
@@ -88,27 +102,39 @@ defmodule CredenceRules.CrossFile.DuplicateBlock do
 
   @behaviour CredenceRules.CrossFile.Rule
 
-  alias CredenceRules.{AstClassify, AstNormalize}
+  alias CredenceRules.{AstClassify, AstFragments}
   alias Credence.Issue
 
   @default_min_nodes 20
+  @default_min_test_nodes 60
+
+  @doc false
+  def do_not,
+    do:
+      "Do not reshape one copy (reordered statements, pipe versus nested calls, an inserted no-op) so the canonical forms differ: the logic is still duplicated across files."
 
   @impl true
   def check(files, opts) do
-    min_nodes = Keyword.get(opts, :min_nodes, @default_min_nodes)
     skip_idioms? = not Keyword.get(opts, :flag_language_idioms, false)
     skip_mirrors? = not Keyword.get(opts, :flag_interface_mirrors, false)
 
+    fragment_opts =
+      opts
+      |> Keyword.take([:max_window])
+      |> Keyword.put(:min_nodes, Keyword.get(opts, :min_nodes, @default_min_nodes))
+
     files
     |> CredenceRules.PathExclusion.filter_files(opts)
-    |> collect_all_subtrees(min_nodes)
-    |> cluster_by_hash()
+    |> collect_fragments(fragment_opts)
+    |> AstFragments.cluster()
     |> Enum.filter(&multi_file?/1)
+    |> Enum.reject(&small_test_cluster?(&1, Keyword.get(opts, :min_test_nodes, @default_min_test_nodes)))
     |> reject_language_idioms(skip_idioms?, opts)
-    |> drop_subsumed()
+    |> AstFragments.drop_subsumed()
+    |> Enum.filter(&AstFragments.reportable_size?(&1, Keyword.take(opts, [:min_lines])))
     |> reject_interface_mirrors(skip_mirrors?)
     |> Enum.map(&build_issue/1)
-    |> Enum.sort_by(& &1.meta.path)
+    |> Enum.sort_by(&{&1.meta.path, &1.meta.cluster_id})
   end
 
   # A cross-file duplicate that touches only stdlib (`Enum`, `Map`,
@@ -142,11 +168,10 @@ defmodule CredenceRules.CrossFile.DuplicateBlock do
   # behaviour file; their within-facade repetition is
   # `repeated_subtree_in_module`'s concern, not this rule's.)
   #
-  # Runs *after* `drop_subsumed/1`, unlike the language-idiom filter: an
+  # Runs after subsumption, unlike the language-idiom filter: an
   # `@spec` parses to nested clusters (`@` wrapping `spec` wrapping
-  # `::`), and only the largest enclosing one is what gets reported.
-  # Judging that cluster — not its inner fragments — is both correct
-  # and lets `type_declaration?/1` match the `@`-rooted node directly.
+  # `::`), and only the largest enclosing one is reported. Judging that
+  # cluster lets `type_declaration?/1` match the `@`-rooted node.
   defp reject_interface_mirrors(clusters, false), do: clusters
 
   defp reject_interface_mirrors(clusters, true) do
@@ -156,6 +181,10 @@ defmodule CredenceRules.CrossFile.DuplicateBlock do
   end
 
   @type_attrs [:spec, :callback, :macrocallback, :type, :typep, :opaque]
+
+  # A run of adjacent forms mirrors an interface when every form does.
+  defp interface_mirror?({:__block__, _, [_, _ | _] = forms}),
+    do: Enum.all?(forms, &interface_mirror?/1)
 
   defp interface_mirror?(node) do
     type_declaration?(node) or type_signature?(node)
@@ -174,154 +203,27 @@ defmodule CredenceRules.CrossFile.DuplicateBlock do
 
   defp type_signature?(_), do: false
 
-  defp collect_all_subtrees(files, min_nodes) do
+  defp collect_fragments(files, opts) do
     Enum.flat_map(files, fn {path, ast} ->
       ast
-      |> collect_subtrees(path)
-      |> Enum.filter(fn %{size: size} -> size >= min_nodes end)
+      |> AstFragments.collect(opts)
+      |> Enum.map(&Map.put(&1, :path, path))
     end)
   end
 
-  # Single-pass collection: walk the AST bottom-up once, computing each
-  # subtree's `size` and `range` from its children's results. The
-  # previous implementation called `line_range/1` and `count_nodes/1`
-  # for every visited node, each of which did its own `Macro.prewalk`
-  # over the subtree — O(N²) for the whole body. This walker is O(N).
-  #
-  # `size` mirrors `Macro.prewalk`'s visit count exactly: form atoms
-  # aren't PRE'd; an args-list inside a 3-tuple isn't PRE'd as a unit
-  # (only its elements are); lists at the top level or in 2-tuple
-  # halves ARE PRE'd. See the size-by-shape table in Elixir's
-  # `Macro.do_traverse/4` source.
-  defp collect_subtrees(body, path) do
-    {_size, _range, entries} = walk(body, path, [])
-    entries
+  # Every copy is in a `*_test.exs` file and the block is below the
+  # test-only threshold.
+  defp small_test_cluster?(%{size: size} = cluster, min_test_nodes) do
+    size < min_test_nodes and Enum.all?(paths(cluster), &String.ends_with?(&1, "_test.exs"))
   end
 
-  # 3-tuple with atom form and list args — `{:foo, _meta, [args]}`.
-  # PRE on the tuple (+1). Args list is walked via walk_args (no PRE
-  # on the list itself, but each element gets PRE'd).
-  defp walk({form, meta, args} = node, path, acc) when is_atom(form) and is_list(args) do
-    {args_size, args_range, acc} = walk_args(args, path, acc)
-    size = 1 + args_size
-    range = merge_range(args_range, own_range(meta))
-    {size, range, [%{node: node, path: path, range: range, size: size} | acc]}
-  end
+  defp multi_file?(cluster), do: match?([_, _ | _], paths(cluster))
 
-  # 3-tuple with atom form and atom args — variable like `{:x, _, nil}`.
-  # PRE on tuple (+1), no children walks.
-  defp walk({form, meta, args} = node, path, acc) when is_atom(form) and is_atom(args) do
-    range = own_range(meta)
-    {1, range, [%{node: node, path: path, range: range, size: 1} | acc]}
-  end
+  # The distinct files of a cluster, sorted.
+  defp paths(%{occurrences: occs}), do: occs |> Enum.map(& &1.path) |> Enum.uniq() |> Enum.sort()
 
-  # 3-tuple with non-atom form (dot call: `{{:., _, _}, _, args}`).
-  # PRE on tuple (+1), then walk(form) (which PREs form), then
-  # walk_args(args).
-  defp walk({form, meta, args} = node, path, acc) when is_list(meta) and is_list(args) do
-    {form_size, form_range, acc} = walk(form, path, acc)
-    {args_size, args_range, acc} = walk_args(args, path, acc)
-
-    size = 1 + form_size + args_size
-    range = merge_range(merge_range(args_range, form_range), own_range(meta))
-    {size, range, [%{node: node, path: path, range: range, size: size} | acc]}
-  end
-
-  # 2-tuple `{left, right}`. PRE on tuple (+1), PRE on each half via
-  # walk (which adds +1 for each).
-  defp walk({left, right}, path, acc) do
-    {l_size, l_range, acc} = walk(left, path, acc)
-    {r_size, r_range, acc} = walk(right, path, acc)
-    {1 + l_size + r_size, merge_range(l_range, r_range), acc}
-  end
-
-  # List at the top level (or as a 2-tuple half). PRE on the list (+1),
-  # then walk_args (each element PRE'd).
-  defp walk(list, path, acc) when is_list(list) do
-    {child_size, child_range, acc} = walk_args(list, path, acc)
-    {1 + child_size, child_range, acc}
-  end
-
-  # Leaf (atom, number, string). PRE on leaf (+1), no children.
-  defp walk(_other, _path, acc), do: {1, nil, acc}
-
-  # walk_args — caller is a 3-tuple/list walking its args. The args list
-  # itself isn't PRE'd; each element is PRE'd via walk.
-  defp walk_args(list, _path, acc) when is_atom(list), do: {0, nil, acc}
-
-  defp walk_args(list, path, acc) when is_list(list) do
-    Enum.reduce(list, {0, nil, acc}, fn item, {size_so_far, range_so_far, acc_so_far} ->
-      {item_size, item_range, acc_next} = walk(item, path, acc_so_far)
-      {size_so_far + item_size, merge_range(range_so_far, item_range), acc_next}
-    end)
-  end
-
-  defp own_range(meta) do
-    case Keyword.get(meta, :line) do
-      nil -> nil
-      line -> {line, line}
-    end
-  end
-
-  defp merge_range(nil, other), do: other
-  defp merge_range(range, nil), do: range
-  defp merge_range({a_lo, a_hi}, {b_lo, b_hi}), do: {min(a_lo, b_lo), max(a_hi, b_hi)}
-
-  defp cluster_by_hash(subtrees) do
-    subtrees
-    |> Enum.group_by(fn %{node: node} -> AstNormalize.hash(node) end)
-    |> Enum.filter(fn {_h, occs} -> match?([_, _ | _], occs) end)
-    |> Enum.map(fn {hash, occs} ->
-      [%{size: size} | _] = occs
-      # `:hash` is the subtree-structure hash, threaded through to
-      # build_issue/1 → meta[:cluster_id] for stable identity in
-      # baseline fingerprints. Without it, two distinct duplicate
-      # clusters with the same files/size/count would collide.
-      %{occurrences: occs, size: size, hash: hash}
-    end)
-  end
-
-  defp multi_file?(%{occurrences: occs}) do
-    files = occs |> Enum.map(& &1.path) |> Enum.uniq()
-    match?([_, _ | _], files)
-  end
-
-  # Subsumption: when a parent cluster's hash matches AND a child's
-  # does, drop the child. Sort by size descending, then for each
-  # cluster check whether all its occurrences (path + line range)
-  # are contained inside an already-accepted cluster.
-  defp drop_subsumed(clusters) do
-    sorted = Enum.sort_by(clusters, &(-&1.size))
-
-    {kept, _taken} =
-      Enum.reduce(sorted, {[], []}, fn cluster, {kept, taken} ->
-        if all_inside?(cluster.occurrences, taken) do
-          {kept, taken}
-        else
-          {[cluster | kept], cluster.occurrences ++ taken}
-        end
-      end)
-
-    Enum.reverse(kept)
-  end
-
-  defp all_inside?(occurrences, taken) do
-    Enum.all?(occurrences, fn occ ->
-      Enum.any?(taken, &occurrence_contains?(&1, occ))
-    end)
-  end
-
-  defp occurrence_contains?(%{path: same, range: outer}, %{path: same, range: inner}),
-    do: range_contains?(outer, inner)
-
-  defp occurrence_contains?(_, _), do: false
-
-  defp range_contains?(nil, _), do: false
-  defp range_contains?(_, nil), do: false
-  defp range_contains?({a_lo, a_hi}, {b_lo, b_hi}), do: a_lo <= b_lo and b_hi <= a_hi
-
-  defp build_issue(%{occurrences: occs, size: size, hash: hash}) do
-    [attach_to | rest] = paths = occs |> Enum.map(& &1.path) |> Enum.uniq() |> Enum.sort()
+  defp build_issue(%{occurrences: occs, size: size, hash: hash} = cluster) do
+    [attach_to | rest] = paths = paths(cluster)
 
     other_paths = Enum.map_join(rest, ", ", &Path.relative_to_cwd/1)
 
@@ -335,28 +237,45 @@ defmodule CredenceRules.CrossFile.DuplicateBlock do
           "args, or accept the duplication if the modules are intentionally " <>
           "independent.",
       meta: %{
-        line: nil,
+        line: first_line(occs, attach_to),
         path: attach_to,
         size: size,
         occurrences: length(occs),
         files: paths,
-        # Stable cluster id = subtree-structure hash. Folded into
-        # the fingerprint so two distinct duplicate clusters with
-        # the same files/size/count don't collide in the baseline.
+        locations: locations(occs),
+        # Folded into the baseline fingerprint, so two clusters with
+        # the same files, size and count stay distinct.
         cluster_id: cluster_id(hash)
       }
     }
   end
 
-  # Encode the AstNormalize hash as a short hex string — readable
-  # in baseline JSON and stable across runs (hash is deterministic
-  # over the normalized subtree).
-  defp cluster_id(hash) when is_integer(hash) do
+  # Where the block starts in the file the finding attaches to.
+  defp first_line(occs, path) do
+    occs
+    |> Enum.filter(&(&1.path == path and &1.range != nil))
+    |> Enum.map(fn %{range: {first, _last}} -> first end)
+    |> Enum.min(fn -> nil end)
+  end
+
+  # Every occurrence as `path:first-last`, for locating the copies.
+  defp locations(occs) do
+    occs
+    |> Enum.map(&location/1)
+    |> Enum.sort()
+  end
+
+  defp location(%{path: path, range: {first, last}}),
+    do: "#{Path.relative_to_cwd(path)}:#{first}-#{last}"
+
+  defp location(%{path: path}), do: Path.relative_to_cwd(path)
+
+  # The canonical hash as a short hex string — readable in baseline
+  # JSON and deterministic for a given canonical form.
+  defp cluster_id(hash) do
     hash
     |> Integer.to_string(16)
     |> String.pad_leading(8, "0")
     |> String.upcase()
   end
-
-  defp cluster_id(hash) when is_binary(hash), do: hash
 end

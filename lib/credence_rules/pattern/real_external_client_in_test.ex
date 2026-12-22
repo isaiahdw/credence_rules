@@ -41,13 +41,21 @@ defmodule CredenceRules.Pattern.RealExternalClientInTest do
 
   ## Detection
 
-  Flags any `test "..."` body that calls a configured HTTP client
-  module, IF the test file contains no `Mox` setup (no
-  `import Mox`, no `use Mox.SetupHelper`, no `Mox.set_mox_*` calls,
-  no `expect/3` / `stub/3` calls).
+  Flags any `test "..."` body that sends a request through a
+  configured HTTP client module, IF the test file contains no `Mox`
+  setup (no `import Mox`, no `use Mox.SetupHelper`, no `Mox.set_mox_*`
+  calls, no `expect/3` / `stub/3` calls) and names no loopback URL.
 
   Default flagged clients: `Req`, `HTTPoison`, `Finch`, `Tesla`,
-  `Mint`, `Hackney`. Configurable via `:client_modules`.
+  `Mint`, `Hackney`. Configurable via `:client_modules`. A call
+  counts when the client is the root of the called module
+  (`Req.get/1`, `Mint.HTTP.request/5`).
+
+  For the default clients only the functions that send a request
+  count: `get`, `post`, `put`, `patch`, `delete`, `head`, `options`,
+  `request`, `send_request`, `async_request`, `stream`,
+  `stream_while`, `run`, `connect`, and their `!` variants. For a
+  module added through `:client_modules`, every function counts.
 
   Mox-presence detection: if the file imports / uses Mox or
   contains any of `Mox.set_mox_global/0`, `Mox.set_mox_private/0`,
@@ -58,6 +66,15 @@ defmodule CredenceRules.Pattern.RealExternalClientInTest do
 
   ## What's NOT flagged
 
+  - Client functions that send nothing: `Req.new/1`,
+    `Req.default_options/0`, `Finch.build/2`,
+    `Finch.get_pool_status/2`.
+  - `Req.Test.*`: the stub API of `Req`.
+  - A project module that ends in a client name
+    (`MyApp.Request.Req.request/2`).
+  - Files with a string literal naming a loopback URL
+    (`"http://localhost:\#{port}/"`, `"http://127.0.0.1:4002"`): the
+    test talks to a server it starts.
   - Calls in `setup` / `setup_all` blocks (those are infrastructure,
     not the test body)
   - Calls in `defp` helpers in the test file (the rule looks at
@@ -75,9 +92,18 @@ defmodule CredenceRules.Pattern.RealExternalClientInTest do
 
   use CredenceRules.Rule
 
+  @do_not "Do not move the call into a `defp` helper or `setup`, add an unused `import Mox`, or swap to `:httpc`: the test still hits the network."
+
   alias CredenceRules.AstKeyword
 
   @default_clients ~w(Req HTTPoison Finch Tesla Mint Hackney)
+
+  @request_functions ~w(get post put patch delete head options request send_request
+                        async_request stream stream_while run connect)
+                     |> Enum.flat_map(&[&1, &1 <> "!"])
+                     |> MapSet.new(&String.to_atom/1)
+
+  @loopback_url ~r{://(?:localhost|127\.0\.0\.1|\[::1\])(?:[:/]|$)}
 
   @mox_setup_atoms ~w(set_mox_global set_mox_private set_mox_from_context expect stub allow)a
 
@@ -96,6 +122,7 @@ defmodule CredenceRules.Pattern.RealExternalClientInTest do
     cond do
       not CredenceRules.TestModule.exunit_file?(ast) -> []
       mox_aware?(ast) -> []
+      loopback_url?(ast) -> []
       true -> collect_test_calls(ast, clients)
     end
   end
@@ -133,6 +160,18 @@ defmodule CredenceRules.Pattern.RealExternalClientInTest do
 
         node, acc ->
           {node, acc}
+      end)
+
+    found?
+  end
+
+  # True if any string literal in the file, interpolated or not, names
+  # a loopback URL.
+  defp loopback_url?(ast) do
+    {_ast, found?} =
+      Macro.prewalk(ast, false, fn
+        node, acc when is_binary(node) -> {node, acc or Regex.match?(@loopback_url, node)}
+        node, acc -> {node, acc}
       end)
 
     found?
@@ -184,7 +223,7 @@ defmodule CredenceRules.Pattern.RealExternalClientInTest do
       Macro.prewalk(body, [], fn
         {{:., _, [{:__aliases__, _, segs}, fun]}, _, args} = node, acc
         when is_atom(fun) and is_list(args) ->
-          if any_segment_matches?(segs, client_set),
+          if request?(segs, fun, client_set),
             do: {node, [{segs, fun} | acc]},
             else: {node, acc}
 
@@ -199,9 +238,16 @@ defmodule CredenceRules.Pattern.RealExternalClientInTest do
     end)
   end
 
-  defp any_segment_matches?(segs, client_set) do
-    Enum.any?(segs, fn s -> MapSet.member?(client_set, Atom.to_string(s)) end)
+  defp request?([:Req, :Test | _], _fun, _client_set), do: false
+
+  defp request?([root | _], fun, client_set) when is_atom(root) do
+    client = Atom.to_string(root)
+
+    MapSet.member?(client_set, client) and
+      (client not in @default_clients or MapSet.member?(@request_functions, fun))
   end
+
+  defp request?(_segs, _fun, _client_set), do: false
 
   defp extract_name(name) when is_binary(name), do: name
   defp extract_name({:__block__, _, [name]}) when is_binary(name), do: name

@@ -18,11 +18,24 @@ defmodule CredenceRules.Pattern.GenServerWithImmutableState do
 
   The rule narrowly fires when **none** of these obvious signals are
   present: every callback returns the same `state` it received, no
-  callback mutates state, AND the module doesn't own an ETS table
+  callback mutates state, the module doesn't own an ETS table
   (`:ets.new/_` calls inside the module are taken as evidence of
-  ownership and skip the rule).
+  ownership and skip the rule), AND the module is not a message
+  receiver.
 
-  Even with the skip, the rule is conservative: a process whose role
+  A **message receiver** has a `handle_info/2` clause that matches a
+  specific message (anything but a bare variable or `_`), or any
+  `handle_continue/2` clause: a PubSub subscriber, a relay that
+  republishes what it is sent, an IO device, a worker that reschedules
+  itself with a timer, a process that runs its work in
+  `handle_continue/2`. The process exists to do that work
+  concurrently with its callers, whatever its state does. A catch-all
+  `handle_info(_msg, state)` does not make a module a receiver.
+
+  Test files are not checked: a GenServer defined in a test is a
+  stand-in process, not application design.
+
+  Even with the skips, the rule is conservative: a process whose role
   is purely "fault isolation" or "ordered access" will still fire,
   because those aren't statically detectable. The rule is best read
   as a "have a second look" prompt, not a hard error.
@@ -36,7 +49,9 @@ defmodule CredenceRules.Pattern.GenServerWithImmutableState do
 
   - every handle_X return tuple's state slot is the exact same
     variable name as the state argument (e.g. `{:reply, x, state}`
-    where the head was `(_, _, state)`), AND
+    where the head was `(_, _, state)`). A head that binds the state
+    under several names (`state = prev_state`,
+    `%State{} = state`) is read through each of them, AND
   - no handler body contains a state-mutation form: `%{state | _}`,
     `Map.put(state, _, _)`, `Map.update(state, ...)`, `update_in`,
     `put_in`, or a local rebind of `state = …`.
@@ -73,6 +88,10 @@ defmodule CredenceRules.Pattern.GenServerWithImmutableState do
 
   use CredenceRules.Rule
 
+  @do_not "Do not rebind the state under another name or add a throwaway field update: the process still holds nothing that changes."
+
+  alias CredenceRules.TestPath
+
   @callbacks_with_state %{
     handle_call: 3,
     handle_cast: 2,
@@ -84,7 +103,11 @@ defmodule CredenceRules.Pattern.GenServerWithImmutableState do
   def priority, do: 470
 
   @impl true
-  def check(ast, _opts) do
+  def check(ast, opts) do
+    if TestPath.test_file?(opts), do: [], else: check_modules(ast)
+  end
+
+  defp check_modules(ast) do
     {_ast, issues} =
       Macro.prewalk(ast, [], fn
         {:defmodule, _meta, [_alias, [{:do, body}]]} = node, acc ->
@@ -108,7 +131,7 @@ defmodule CredenceRules.Pattern.GenServerWithImmutableState do
         :ok
 
       use_meta ->
-        if ets_owner?(body) do
+        if ets_owner?(body) or message_receiver?(stmts) do
           # GenServer is legitimately playing the "ETS table owner" role.
           # The body's `state` map is often empty or near-empty because
           # the actual mutable state lives in the ETS table, which is
@@ -154,6 +177,24 @@ defmodule CredenceRules.Pattern.GenServerWithImmutableState do
     found?
   end
 
+  # A `handle_info/2` clause that matches a specific message, or any
+  # `handle_continue/2` clause.
+  defp message_receiver?(stmts) do
+    Enum.any?(stmts, fn
+      {kind, _, [head | _]} when kind in [:def, :defp] -> receiver_head?(head)
+      _ -> false
+    end)
+  end
+
+  defp receiver_head?({:when, _, [inner | _]}), do: receiver_head?(inner)
+
+  defp receiver_head?({:handle_continue, _, [_continue, _state]}), do: true
+
+  defp receiver_head?({:handle_info, _, [message, _state]}),
+    do: not match?({var, _, ctx} when is_atom(var) and is_atom(ctx), message)
+
+  defp receiver_head?(_head), do: false
+
   defp stmt_list({:__block__, _, stmts}), do: stmts
   defp stmt_list(stmt), do: [stmt]
 
@@ -171,7 +212,7 @@ defmodule CredenceRules.Pattern.GenServerWithImmutableState do
     end)
   end
 
-  # Collects all `handle_X` defs as `{state_arg_name, body}` tuples.
+  # Collects all `handle_X` defs as `{state_arg_names, body}` tuples.
   defp collect_callbacks(stmts) do
     Enum.flat_map(stmts, fn
       {kind, _, [head, [{:do, body}]]} when kind in [:def, :defp] ->
@@ -199,28 +240,32 @@ defmodule CredenceRules.Pattern.GenServerWithImmutableState do
 
       true ->
         # State is always the LAST positional arg in the callbacks we track.
-        case List.last(args) do
-          {state_name, _, ctx} when is_atom(state_name) and is_atom(ctx) ->
-            {:ok, state_name}
-
-          _ ->
-            :no
+        case args |> List.last() |> state_names() do
+          [] -> :no
+          names -> {:ok, names}
         end
     end
   end
 
   defp extract_callback(_), do: :no
 
+  # The variables the state argument is bound to: `state` → `[:state]`,
+  # `state = prev_state` → `[:state, :prev_state]`,
+  # `%State{} = state` → `[:state]`.
+  defp state_names({:=, _, [left, right]}), do: state_names(left) ++ state_names(right)
+  defp state_names({name, _, ctx}) when is_atom(name) and is_atom(ctx), do: [name]
+  defp state_names(_pattern), do: []
+
   # True if every return-tuple in the body uses `state_arg` literally in
   # the state slot. Conservative: any return whose state slot isn't a
   # bare `^state_arg` variable counts as "mutated" (so the rule doesn't
   # fire). We're looking for the smoking gun: `{:reply, _, state}`
   # everywhere, where `state` is the same name as the arg.
-  defp state_passthrough?({state_arg, body}) do
+  defp state_passthrough?({state_args, body}) do
     returns = collect_returns(body)
 
     # No returns matched? Don't flag — likely a delegate or complex flow.
-    returns != [] and Enum.all?(returns, &same_var?(&1, state_arg))
+    returns != [] and Enum.all?(returns, &state_var?(&1, state_args))
   end
 
   # Walks the body collecting the state slot of every `{:reply, _, S}` /
@@ -244,11 +289,13 @@ defmodule CredenceRules.Pattern.GenServerWithImmutableState do
     returns
   end
 
-  defp same_var?({name, _, ctx}, name) when is_atom(name) and is_atom(ctx), do: true
-  defp same_var?(_, _), do: false
+  defp state_var?({name, _, ctx}, names) when is_atom(name) and is_atom(ctx), do: name in names
+  defp state_var?(_, _), do: false
 
   # True if the body contains any obvious state-mutation idiom.
-  defp mutates_state?({state_arg, body}) do
+  defp mutates_state?({state_args, body}), do: Enum.any?(state_args, &mutates?(body, &1))
+
+  defp mutates?(body, state_arg) do
     body
     |> Macro.prewalk(false, fn
       _node, true ->

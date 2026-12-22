@@ -19,14 +19,14 @@ defmodule CredenceRules.Pattern.EnumIntoForMapNew do
 
   ## Companion
 
-  `CredenceRules.Pattern.MapIntoLiteral` already catches
-  `Enum.map(...) |> Enum.into(%{})` (the double-walk pattern). This
-  rule covers the remaining shapes where the source is **not** an
-  `Enum.map` — those would be a more egregious flaw and own their own
-  rule.
+  Upstream `prefer_map_new` reports `Enum.map(...) |> Enum.into(%{})`
+  (the double-walk pattern). This rule covers the shapes where the
+  source is **not** an `Enum.map`.
   """
 
   use CredenceRules.Rule
+
+  @upstream_equivalents [:prefer_map_new]
 
   @impl true
   def priority, do: 400

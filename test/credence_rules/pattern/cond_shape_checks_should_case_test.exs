@@ -40,6 +40,27 @@ defmodule CredenceRules.Pattern.CondShapeChecksShouldCaseTest do
   end
 
   describe "check/2 — not flagged" do
+    test "branches that also test another variable" do
+      source = ~S"""
+      cond do
+        type == :object and is_map(value) -> check_properties(value)
+        type == :array and is_list(value) -> check_items(value)
+        true -> []
+      end
+      """
+
+      one_value = ~S"""
+      cond do
+        is_map(value) and map_size(value) > 0 -> check_properties(value)
+        is_list(value) and value != [] -> check_items(value)
+        true -> []
+      end
+      """
+
+      assert [] = analyze(source)
+      assert [_] = analyze(one_value)
+    end
+
     test "unrelated boolean conditions (the right cond use case)" do
       source = ~S"""
       cond do

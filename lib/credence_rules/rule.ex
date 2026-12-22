@@ -1,11 +1,8 @@
-# credence-file:hub_module — the Rule behaviour is the shared contract every
-#   catalog rule `use`s, so its high fan-in is the catalog scaling by design
-#   rather than a god-module
 defmodule CredenceRules.Rule do
   @moduledoc """
   Thin wrapper around `Credence.Pattern.Rule` for this catalog.
 
-  Three responsibilities:
+  Responsibilities:
 
   1. **Default `fix_patches/2`.** Every rule here is check-only —
      no auto-fixes — so without the default, every rule module
@@ -30,6 +27,30 @@ defmodule CredenceRules.Rule do
      the prose message. The text and github formats stay terse —
      hints are agent-targeted, message stays human-targeted.
 
+     `@do_not` names the rewrite that would stop the rule from matching
+     while leaving the defect in place (`"Do not switch to Map.get/2:
+     a missing key still yields nil"`), so an agent does not silence
+     the finding that way.
+
+  4. **`@upstream_equivalents` module attribute.** A list of upstream
+     Credence rule atoms that report the same defect with the same
+     advice. When one of them reports a line, the analyser drops this
+     rule's finding on that line, so the defect is reported once. The
+     rule still reports the shapes the upstream rule does not match. A
+     finding that sets `meta.last_line` yields to an upstream report on
+     any line from `meta.line` through it.
+
+         @upstream_equivalents [:no_list_append_in_reduce]
+
+  5. **`@supersedes` module attribute.** A list of rules of this
+     catalog that report the same defect in more general terms. Where
+     this rule reports a line, the analyser drops their findings on
+     that line, so the specific finding is the one reported. Name a
+     rule here only when this rule's severity and confidence are at
+     least as high as its own.
+
+         @supersedes [:raise_without_module]
+
   Usage:
 
       defmodule CredenceRules.Pattern.Foo do
@@ -53,9 +74,9 @@ defmodule CredenceRules.Rule do
         def check(ast, _opts), do: []
       end
 
-  All four attributes are optional. When absent, the analyser
+  Every attribute is optional. When absent, the analyser
   uses defaults (severity from category, confidence from heuristic
-  table, hint/carve_outs left as nil/[]).
+  table, hint/do_not/carve_outs/upstream_equivalents/supersedes left as nil/[]).
   """
 
   defmacro __using__(opts) do
@@ -69,6 +90,9 @@ defmodule CredenceRules.Rule do
       Module.register_attribute(__MODULE__, :confidence, persist: false)
       Module.register_attribute(__MODULE__, :hint, persist: false)
       Module.register_attribute(__MODULE__, :carve_outs, persist: false)
+      Module.register_attribute(__MODULE__, :do_not, persist: false)
+      Module.register_attribute(__MODULE__, :upstream_equivalents, persist: false)
+      Module.register_attribute(__MODULE__, :supersedes, persist: false)
 
       @before_compile CredenceRules.Rule
 
@@ -84,6 +108,9 @@ defmodule CredenceRules.Rule do
     confidence = Module.get_attribute(env.module, :confidence)
     hint = Module.get_attribute(env.module, :hint)
     carve_outs = Module.get_attribute(env.module, :carve_outs) || []
+    do_not = Module.get_attribute(env.module, :do_not)
+    upstream_equivalents = Module.get_attribute(env.module, :upstream_equivalents) || []
+    supersedes = Module.get_attribute(env.module, :supersedes) || []
 
     quote do
       @doc false
@@ -97,6 +124,15 @@ defmodule CredenceRules.Rule do
 
       @doc false
       def carve_outs, do: unquote(carve_outs)
+
+      @doc false
+      def do_not, do: unquote(do_not)
+
+      @doc false
+      def upstream_equivalents, do: unquote(upstream_equivalents)
+
+      @doc false
+      def supersedes, do: unquote(supersedes)
     end
   end
 end

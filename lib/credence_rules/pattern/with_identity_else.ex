@@ -20,6 +20,17 @@ defmodule CredenceRules.Pattern.WithIdentityElse do
         format(result)
       end
 
+  ## Detection
+
+  Fires when every `else` clause rebuilds its own pattern.
+
+  A clause whose pattern contains a map or struct is not an identity:
+  `%{a: a} -> %{a: a}` drops every other key.
+
+  Without a catch-all clause (`other -> other`) the `else` raises
+  `WithClauseError` on an unmatched value, while a `with` that has no
+  `else` returns it. The finding says so when that applies.
+
   Companion: `CredenceRules.Pattern.WithIdentityDo` catches the
   no-else identity case.
 
@@ -28,6 +39,8 @@ defmodule CredenceRules.Pattern.WithIdentityElse do
   """
 
   use CredenceRules.Rule
+
+  alias CredenceRules.IdentityClause
 
   alias CredenceRules.AstKeyword
 
@@ -39,9 +52,10 @@ defmodule CredenceRules.Pattern.WithIdentityElse do
     {_ast, issues} =
       Macro.prewalk(ast, [], fn
         {:with, meta, args} = node, acc when is_list(args) ->
-          if identity_else?(args),
-            do: {node, [build_issue(meta) | acc]},
-            else: {node, acc}
+          case identity_else(args) do
+            {:ok, exhaustive?} -> {node, [build_issue(meta, exhaustive?) | acc]}
+            :error -> {node, acc}
+          end
 
         node, acc ->
           {node, acc}
@@ -50,19 +64,14 @@ defmodule CredenceRules.Pattern.WithIdentityElse do
     Enum.reverse(issues)
   end
 
-  defp identity_else?(args) do
-    case last_arg(args) do
-      kw when is_list(kw) ->
-        case AstKeyword.get(kw, :else) do
-          clauses when is_list(clauses) and clauses != [] ->
-            Enum.all?(clauses, &identity_clause?/1)
-
-          _ ->
-            false
-        end
-
-      _ ->
-        false
+  # `{:ok, exhaustive?}` when every `else` clause is an identity.
+  defp identity_else(args) do
+    with kw when is_list(kw) <- last_arg(args),
+         [_ | _] = clauses <- AstKeyword.get(kw, :else),
+         true <- Enum.all?(clauses, &IdentityClause.identity?/1) do
+      {:ok, Enum.any?(clauses, &IdentityClause.catch_all?/1)}
+    else
+      _ -> :error
     end
   end
 
@@ -70,23 +79,21 @@ defmodule CredenceRules.Pattern.WithIdentityElse do
   defp last_arg([_ | rest]), do: last_arg(rest)
   defp last_arg([]), do: nil
 
-  defp identity_clause?({:->, _, [[pattern], body]}), do: strip(pattern) == strip(body)
-  defp identity_clause?(_), do: false
-
-  defp strip(ast) do
-    Macro.prewalk(ast, fn
-      {form, _meta, args} -> {form, [], args}
-      other -> other
-    end)
-  end
-
-  defp build_issue(meta) do
+  defp build_issue(meta, exhaustive?) do
     %Issue{
       rule: :with_identity_else,
       message:
         "Identity `else` in `with` — every clause returns exactly what it matched. " <>
-          "Drop the `else` block; `with` already passes failure shapes through.",
+          "Drop the `else` block; `with` already passes failure shapes through." <>
+          non_exhaustive_note(exhaustive?),
       meta: %{line: Keyword.get(meta, :line)}
     }
   end
+
+  defp non_exhaustive_note(true), do: ""
+
+  defp non_exhaustive_note(false),
+    do:
+      " The `else` raises `WithClauseError` on a value no clause matches; " <>
+        "without it `with` returns that value."
 end

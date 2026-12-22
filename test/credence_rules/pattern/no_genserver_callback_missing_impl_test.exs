@@ -62,7 +62,7 @@ defmodule CredenceRules.Pattern.NoGenServerCallbackMissingImplTest do
 
       issues = analyze(source)
       flagged = Enum.map(issues, & &1.message)
-      assert length(issues) == 3
+      assert [_, _, _] = issues
       assert Enum.any?(flagged, &(&1 =~ "handle_call/3"))
       assert Enum.any?(flagged, &(&1 =~ "handle_cast/2"))
       assert Enum.any?(flagged, &(&1 =~ "handle_info/2"))
@@ -160,8 +160,8 @@ defmodule CredenceRules.Pattern.NoGenServerCallbackMissingImplTest do
       # handle_info/2 has no @impl and is a different name/arity, so its
       # FIRST clause gets flagged (sibling tracking is per name/arity).
       issues = analyze(source)
-      assert length(issues) == 1
-      assert hd(issues).message =~ "handle_info/2"
+      assert [issue] = issues
+      assert issue.message =~ "handle_info/2"
     end
 
     test "covers handle_continue/2 and terminate/2" do
@@ -214,6 +214,39 @@ defmodule CredenceRules.Pattern.NoGenServerCallbackMissingImplTest do
       """
 
       assert [_] = analyze(source)
+    end
+
+    test "does NOT flag start/2 and stop/1 outside an Application module" do
+      source = ~S"""
+      defmodule MyApp.Client do
+        use GenServer
+
+        def start(id, opts), do: GenServer.start(__MODULE__, {id, opts})
+        def stop(pid), do: GenServer.stop(pid)
+
+        def init(arg), do: {:ok, arg}
+      end
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.message =~ "init/1"
+    end
+
+    test "does NOT flag clauses after a bodiless head that carries @impl" do
+      source = ~S"""
+      defmodule MyApp.Connection do
+        @behaviour :gen_statem
+
+        @impl true
+        def handle_event(event_type, event_data, state, data)
+
+        def handle_event(:internal, :connect, :idle, data), do: {:keep_state, data}
+        def handle_event(:info, _message, _state, data), do: {:keep_state, data}
+      end
+      """
+
+      assert [] = analyze(source)
+      assert [%{meta: %{line: 5}}] = analyze(String.replace(source, "  @impl true\n", "\n"))
     end
 
     test "flags inside `use Agent` modules" do

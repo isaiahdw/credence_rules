@@ -69,6 +69,8 @@ defmodule CredenceRules.Pattern.ConditionalSupervisorChild do
 
   use CredenceRules.Rule
 
+  @do_not "Do not build the list in a variable or helper (`children ++ extra`, `maybe_child()`) before `Supervisor.init/2`: the topology still depends on a branch."
+
   @sup_calls MapSet.new([
                {:Supervisor, :init},
                {:Supervisor, :start_link}

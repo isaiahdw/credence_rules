@@ -129,4 +129,124 @@ defmodule CredenceRules.Pattern.GenServerWithImmutableStateTest do
       assert analyze(source) == []
     end
   end
+
+  describe "check/2 — message receivers, aliased state, tests" do
+    @calculator ~S"""
+    defmodule Calc do
+      use GenServer
+
+      def init(_), do: {:ok, %{}}
+      def handle_call({:add, a, b}, _from, state), do: {:reply, a + b, state}
+    end
+    """
+
+    test "does NOT flag a module that handles a specific info message" do
+      source = ~S"""
+      defmodule Relay do
+        use GenServer
+
+        def init(topic), do: {:ok, topic}
+
+        def handle_info({:runtime_broadcast, message}, state) do
+          Phoenix.PubSub.broadcast(MyApp.PubSub, state, message)
+          {:noreply, state}
+        end
+
+        def handle_info(_message, state), do: {:noreply, state}
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+
+    test "does NOT flag a module that works in handle_continue" do
+      source = ~S"""
+      defmodule UniqueTask do
+        use GenServer
+
+        def init(fun), do: {:ok, fun, {:continue, :run}}
+
+        def handle_continue(:run, fun) do
+          fun.()
+          {:stop, :shutdown, fun}
+        end
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+
+    test "flags a calculator whose only handle_info is a catch-all" do
+      source = ~S"""
+      defmodule Calc do
+        use GenServer
+
+        def init(_), do: {:ok, %{}}
+        def handle_call({:add, a, b}, _from, state), do: {:reply, a + b, state}
+        def handle_info(_message, state), do: {:noreply, state}
+      end
+      """
+
+      assert [_] = analyze(source)
+    end
+
+    test "does NOT flag state rebound under a `state = prev_state` head" do
+      source = ~S"""
+      defmodule Recents do
+        use GenServer
+
+        def init(_), do: {:ok, %{recent: []}}
+        def handle_call(:recent, _from, state), do: {:reply, state.recent, state}
+
+        def handle_cast({:add, file}, state = prev_state) do
+          state = %{state | recent: [file | state.recent]}
+          broadcast(state, prev_state)
+          {:noreply, state}
+        end
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+
+    test "flags a pass-through callback whose head binds the state twice" do
+      source = ~S"""
+      defmodule Calc do
+        use GenServer
+
+        def init(_), do: {:ok, %{}}
+        def handle_call({:add, a, b}, _from, %{} = state), do: {:reply, a + b, state}
+        def handle_cast(:noop, state = same), do: {:noreply, same}
+      end
+      """
+
+      assert [_] = analyze(source)
+    end
+
+    test "does NOT flag a GenServer defined in a test file" do
+      {:ok, ast} = Code.string_to_quoted(@calculator)
+
+      assert [_] = GenServerWithImmutableState.check(ast, source_path: "lib/calc.ex")
+      assert [] = GenServerWithImmutableState.check(ast, source_path: "test/calc_test.exs")
+    end
+  end
+
+  describe "check/2 — handle_continue with a variable continue term" do
+    test "does NOT flag a module that runs a function handed to handle_continue" do
+      source = ~S"""
+      defmodule Task do
+        use GenServer
+
+        def init(fun), do: {:ok, nil, {:continue, fun}}
+
+        def handle_continue(fun, state) do
+          fun.()
+          {:stop, :shutdown, state}
+        end
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+  end
 end

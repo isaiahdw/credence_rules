@@ -3,9 +3,9 @@ defmodule CredenceRules.Pattern.ApplicationPutEnvInCodeTest do
 
   alias CredenceRules.Pattern.ApplicationPutEnvInCode
 
-  defp analyze(source) do
+  defp analyze(source, opts \\ []) do
     {:ok, ast} = Code.string_to_quoted(source)
-    ApplicationPutEnvInCode.check(ast, [])
+    ApplicationPutEnvInCode.check(ast, opts)
   end
 
   defp analyze_sourceror(source) do
@@ -137,6 +137,171 @@ defmodule CredenceRules.Pattern.ApplicationPutEnvInCodeTest do
       """
 
       assert [_] = analyze_sourceror(source)
+    end
+  end
+
+  describe "check/2 — file path" do
+    @case_template_test ~S"""
+    defmodule MyAppWeb.PageControllerTest do
+      use MyAppWeb.ConnCase
+
+      setup do
+        Application.put_env(:my_app, :adapter, FakeAdapter)
+        :ok
+      end
+    end
+    """
+
+    test "does NOT flag a test module that uses a project case template" do
+      assert analyze(@case_template_test, source_path: "test/my_app_web/page_controller_test.exs") ==
+               []
+    end
+
+    test "does NOT flag a helper under test/support" do
+      source = ~S"""
+      defmodule MyApp.TestHelpers do
+        def put_adapter(mod), do: Application.put_env(:my_app, :adapter, mod)
+      end
+      """
+
+      assert analyze(source, source_path: "test/support/test_helpers.ex") == []
+    end
+
+    test "does NOT flag test/test_helper.exs" do
+      assert analyze(~S"Application.put_env(:my_app, :adapter, Fake)",
+               source_path: "test/test_helper.exs"
+             ) == []
+    end
+
+    test "does NOT flag a script outside test" do
+      assert analyze(~S"Application.put_env(:kernel, :inet_dist_listen_min, 9000)",
+               source_path: "rel/overlays/bin/start.exs"
+             ) == []
+    end
+
+    test "DOES flag the same module body under lib" do
+      assert [_] = analyze(@case_template_test, source_path: "lib/my_app_web/page_controller.ex")
+    end
+  end
+
+  describe "check/2 — boot and entry points" do
+    test "does NOT flag a module that uses Application" do
+      source = ~S"""
+      defmodule MyApp.Application do
+        use Application
+
+        def start(_type, _args) do
+          expand_tmp_dir()
+          Supervisor.start_link([], strategy: :one_for_one)
+        end
+
+        defp expand_tmp_dir do
+          Application.put_env(:my_app, :tmp_dir, Path.expand("tmp"))
+        end
+      end
+      """
+
+      assert analyze(source) == []
+      assert analyze_sourceror(source) == []
+    end
+
+    test "does NOT flag a function that also starts the application" do
+      for start <- [
+            "{:ok, _} = Application.ensure_all_started(:my_app)",
+            ":ok = Application.ensure_started(:my_app)",
+            ":ok = Application.start(:my_app)",
+            ~S|Mix.Task.run("app.start")|
+          ] do
+        source = """
+        defmodule MyApp.Release do
+          defp start_app do
+            Application.put_env(:my_app, :serve, false)
+            #{start}
+          end
+        end
+        """
+
+        assert analyze(source) == [], "expected no finding with #{start}"
+        assert analyze_sourceror(source) == [], "expected no finding with #{start}"
+      end
+    end
+
+    test "flags a function beside the one that starts the application" do
+      source = ~S"""
+      defmodule MyApp.Release do
+        def migrate do
+          {:ok, _} = Application.ensure_all_started(:my_app)
+        end
+
+        def pause(flag) do
+          Application.put_env(:my_app, :paused, flag)
+        end
+      end
+      """
+
+      assert [%{meta: %{line: 7}}] = analyze(source)
+    end
+
+    test "flags a function that starts a task, not the application" do
+      source = ~S"""
+      defmodule MyApp.Worker do
+        def run(mod) do
+          Application.put_env(:my_app, :adapter, mod)
+          Mix.Task.run("compile")
+          Task.start(fn -> :ok end)
+        end
+      end
+      """
+
+      assert [_] = analyze(source)
+    end
+
+    test "does NOT flag the body of an escript main/1" do
+      source = ~S"""
+      defmodule MyApp.CLI do
+        def main(args) when is_list(args) do
+          Application.put_env(:elixir, :ansi_enabled, true)
+          run(args)
+        end
+      end
+      """
+
+      assert analyze(source) == []
+      assert analyze_sourceror(source) == []
+    end
+
+    test "flags main with another arity" do
+      source = ~S"""
+      defmodule MyApp.Page do
+        def main(conn, flag) do
+          Application.put_env(:my_app, :flag, flag)
+          conn
+        end
+      end
+      """
+
+      assert [_] = analyze(source)
+    end
+
+    test "does NOT flag a call with persistent: true" do
+      assert analyze(~S"Application.put_env(:my_app, :port, 0, persistent: true)") == []
+      assert analyze(~S"Application.put_all_env(entries, persistent: true)") == []
+      assert analyze_sourceror(~S"Application.put_env(:my_app, :port, 0, persistent: true)") == []
+      assert analyze(~S"entries |> Application.put_all_env(persistent: true)") == []
+    end
+
+    test "flags a piped call and reports its full arity" do
+      assert [issue] = analyze(~S"entries |> Application.put_all_env()")
+      assert issue.message =~ "put_all_env/1"
+
+      assert [issue] = analyze(~S":my_app |> Application.put_env(:port, 0)")
+      assert issue.message =~ "put_env/3"
+    end
+
+    test "flags a call with another option or persistent: false" do
+      assert [_] = analyze(~S"Application.put_env(:my_app, :port, 0, timeout: 100)")
+      assert [_] = analyze(~S"Application.put_env(:my_app, :port, 0, persistent: false)")
+      assert [_] = analyze(~S"Application.put_env(:my_app, persistent: true)")
     end
   end
 end

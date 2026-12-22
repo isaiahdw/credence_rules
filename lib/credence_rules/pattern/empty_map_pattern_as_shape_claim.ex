@@ -26,18 +26,17 @@ defmodule CredenceRules.Pattern.EmptyMapPatternAsShapeClaim do
       end
 
       def handle(%{} = payload) do
-        decode(payload["body"])    # payload might not have "body"
+        decode(Map.fetch!(payload, "body"))    # payload might not have "body"
       end
 
       case payload do
-        %{} -> Map.get(payload, :id)
+        %{} -> payload.id
         _ -> :error
       end
 
   Each pattern matches all maps (including `%{}` itself or maps
   with completely different keys). The body's key access then
-  crashes with `KeyError` or returns `nil` when the assumption
-  is wrong.
+  crashes with `KeyError` when the assumption is wrong.
 
   ## Good
 
@@ -65,11 +64,10 @@ defmodule CredenceRules.Pattern.EmptyMapPatternAsShapeClaim do
 
   Flags function heads and case clauses that use `%{}` (the
   EMPTY map pattern — no keys) as the matched pattern AND
-  whose body accesses specific keys via:
+  whose body reads a key in a way that raises when it is absent:
 
   - `var.field` (dot access)
-  - `Map.get(var, key)` / `Map.fetch(var, key)` / `Map.fetch!(var, key)`
-  - `var[key]` (bracket access)
+  - `Map.fetch!(var, key)`
 
   Match shapes flagged:
 
@@ -83,6 +81,10 @@ defmodule CredenceRules.Pattern.EmptyMapPatternAsShapeClaim do
   - `%{key: _}` with at least one key — that IS a shape claim.
   - `%{}` patterns where the body doesn't access specific keys
     (`def handle(%{}), do: :is_a_map`).
+  - Bodies that read keys only with `var[key]`, `Map.get/2,3` or
+    `Map.fetch/2`. Those reads return `nil` or `:error` for a missing
+    key, so the body does not assume the key exists and `%{}` is a
+    map-type assertion.
   - `case x do %{} -> :map; _ -> :other end` — pure type
     discrimination, no key extraction.
 
@@ -91,9 +93,9 @@ defmodule CredenceRules.Pattern.EmptyMapPatternAsShapeClaim do
   Real correctness risk — code that compiles silently and
   crashes at runtime when the assumed keys are missing. Confidence
   is `:medium` because the rule can't always tell whether the
-  body's key access is gated by other logic (Map.has_key? earlier,
-  defensive `Map.get(_, _, default)`). Advisory tier; reviewers
-  can accept genuine "I really do accept any map" cases.
+  body's key access is gated by other logic (`Map.has_key?/2`
+  earlier). Advisory tier; reviewers can accept genuine "I really
+  do accept any map" cases.
   """
 
   use CredenceRules.Rule
@@ -134,8 +136,10 @@ defmodule CredenceRules.Pattern.EmptyMapPatternAsShapeClaim do
     "Body that doesn't access specific keys (`def handle(%{}), do: :is_a_map`) — pure type discrimination, not flagged.",
     "Patterns with at least one key (`%{id: _}`, `%{\"type\" => _}`) — real shape claims, not flagged.",
     "Outside pattern position (`map = %{}` assignment for initialization) — not flagged.",
-    "Functions with `Map.get(_, _, default)` or `Map.fetch/2` in the body — defensive access. Rule can't tell; reviewer call."
+    "Bodies that read keys only with `var[key]`, `Map.get/2,3` or `Map.fetch/2` — a missing key yields `nil` or `:error`, not flagged."
   ]
+
+  @do_not "Do not swap `%{}` for an `is_map/1` guard or read the keys with `get_in/2`: the head still accepts maps that lack the keys the body uses."
 
   @impl true
   def priority, do: 490
@@ -238,13 +242,8 @@ defmodule CredenceRules.Pattern.EmptyMapPatternAsShapeClaim do
         {{:., _, [target, _field]}, _, []} = node, _ ->
           if same?(target, normalized), do: {node, true}, else: {node, false}
 
-        # Map.get(var, _) / Map.fetch(var, _) / Map.fetch!(var, _)
-        {{:., _, [{:__aliases__, _, [:Map]}, fun]}, _, [target | _]} = node, _
-        when fun in [:get, :fetch, :fetch!] ->
-          if same?(target, normalized), do: {node, true}, else: {node, false}
-
-        # var[key]
-        {{:., _, [Access, :get]}, _, [target | _]} = node, _ ->
+        # Map.fetch!(var, _)
+        {{:., _, [{:__aliases__, _, [:Map]}, :fetch!]}, _, [target | _]} = node, _ ->
           if same?(target, normalized), do: {node, true}, else: {node, false}
 
         node, acc ->

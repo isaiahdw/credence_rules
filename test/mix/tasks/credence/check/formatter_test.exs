@@ -209,6 +209,113 @@ defmodule Mix.Tasks.Credence.Check.FormatterTest do
     end
   end
 
+  describe "render/2 — :sarif" do
+    defp sarif(report), do: :sarif |> Formatter.render(report) |> Jason.decode!()
+
+    test "parses as a format name" do
+      assert {:ok, :sarif} = Formatter.parse("sarif")
+    end
+
+    test "emits one run with a result per finding and a descriptor per rule" do
+      issues = [
+        %{
+          path: "lib/a.ex",
+          rule: :string_to_atom_unsafe,
+          line: 7,
+          message: "unsafe",
+          severity: :high,
+          confidence: :high,
+          fingerprint: "FP1"
+        },
+        %{
+          path: "lib/a.ex",
+          rule: :hub_module,
+          line: nil,
+          message: "hub",
+          severity: :low,
+          confidence: :medium,
+          fingerprint: "FP2"
+        }
+      ]
+
+      assert %{"version" => "2.1.0", "runs" => [run]} = sarif(build_report(issues, 1))
+      assert ["hub_module", "string_to_atom_unsafe"] = Enum.map(run["tool"]["driver"]["rules"], & &1["id"])
+
+      assert [hub, unsafe] = run["results"]
+      assert %{"ruleId" => "hub_module", "ruleIndex" => 0, "level" => "note"} = hub
+      assert [%{"physicalLocation" => hub_location}] = hub["locations"]
+      refute Map.has_key?(hub_location, "region")
+      refute Map.has_key?(hub, "baselineState")
+
+      assert %{"ruleId" => "string_to_atom_unsafe", "ruleIndex" => 1, "level" => "error"} = unsafe
+      assert unsafe["partialFingerprints"] == %{"credenceFingerprint/v1" => "FP1"}
+
+      assert [
+               %{
+                 "physicalLocation" => %{
+                   "artifactLocation" => %{"uri" => "lib/a.ex"},
+                   "region" => %{"startLine" => 7}
+                 }
+               }
+             ] =
+               unsafe["locations"]
+    end
+
+    test "lists the copies of a duplication finding as related locations" do
+      issue = %{
+        path: "lib/a.ex",
+        rule: :cross_file_duplicate_block,
+        line: 3,
+        message: "dup",
+        severity: :low,
+        confidence: :high,
+        meta: %{locations: ["lib/a.ex:3-9", "lib/b.ex:12-18"]}
+      }
+
+      assert %{"runs" => [%{"results" => [result]}]} = sarif(build_report([issue], 1))
+
+      assert [
+               _,
+               %{
+                 "id" => 1,
+                 "physicalLocation" => %{
+                   "artifactLocation" => %{"uri" => "lib/b.ex"},
+                   "region" => %{"startLine" => 12, "endLine" => 18}
+                 }
+               }
+             ] =
+               result["relatedLocations"]
+    end
+
+    test "marks each result new or unchanged when a baseline is loaded" do
+      fresh = %{
+        path: "lib/a.ex",
+        rule: :hub_module,
+        line: nil,
+        message: "new",
+        severity: :low,
+        confidence: :high
+      }
+
+      known = %{
+        path: "lib/b.ex",
+        rule: :hub_module,
+        line: nil,
+        message: "old",
+        severity: :low,
+        confidence: :high
+      }
+
+      report =
+        [fresh, known]
+        |> build_report(2)
+        |> Map.merge(%{baseline_status: {:loaded, ".credence-baseline.json"}, new_issues: [fresh]})
+
+      assert %{"runs" => [%{"results" => results}]} = sarif(report)
+      assert Enum.map(results, & &1["baselineState"]) == ["new", "unchanged"]
+    end
+  end
+
   describe "render/2 — :ai" do
     test "emits single-line JSON envelope" do
       output = Formatter.render(:ai, build_report([], 4))
@@ -254,6 +361,31 @@ defmodule Mix.Tasks.Credence.Check.FormatterTest do
 
       output = Formatter.render(:ai, build_report(issues, 1))
       assert output =~ ~s(line with \\"quote\\" and \\\\ backslash)
+    end
+  end
+
+  describe "render/2 — findings per 1,000 lines" do
+    # One finding over five files of 100 lines each: 2.0 per 1,000 lines.
+    defp rated_report,
+      do: build_report([finding("lib/a.ex", :rescue_catch_all, 3, "bare rescue")], 5)
+
+    test ":text prints the rate in the summary" do
+      assert Formatter.render(:text, rated_report()) =~ "Per 1,000 lines: 2.0 findings"
+    end
+
+    test ":github appends the rate to the summary annotation" do
+      assert Formatter.render(:github, rated_report()) =~ "2.0 finding(s) per 1,000 lines."
+    end
+
+    test ":ai carries both rates" do
+      payload = :ai |> Formatter.render(rated_report()) |> Jason.decode!()
+      assert payload["findings_per_kloc"] == 2.0
+      assert payload["weighted_per_kloc"] == 10.0
+    end
+
+    test ":sarif carries the rate in the run properties" do
+      %{"runs" => [run]} = :sarif |> Formatter.render(rated_report()) |> Jason.decode!()
+      assert run["properties"] == %{"lines" => 500, "findingsPerKloc" => 2.0, "weightedPerKloc" => 10.0}
     end
   end
 

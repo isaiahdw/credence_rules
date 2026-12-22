@@ -56,6 +56,39 @@ defmodule CredenceRules.Pattern.RepeatedCaseArmBodyTest do
   end
 
   describe "check/2 — not flagged" do
+    test "ignores arms whose patterns differ in structure" do
+      source = ~S"""
+      case Task.yield(task, timeout) do
+        {:ok, []} -> error(:dns_resolution_failed)
+        {:ok, addresses} -> validate(addresses, host)
+        {:exit, _reason} -> error(:dns_resolution_failed)
+      end
+      """
+
+      same_shape = ~S"""
+      case Task.yield(task, timeout) do
+        {:ok, :none} -> error(:dns_resolution_failed)
+        {:ok, addresses} -> validate(addresses, host)
+        {:exit, :none} -> error(:dns_resolution_failed)
+      end
+      """
+
+      assert [] = analyze(source)
+      assert [_] = analyze(same_shape)
+    end
+
+    test "ignores a named catch-all arm" do
+      source = ~S"""
+      case credential do
+        %Token{grant_type: "client_credentials"} -> {:error, :invalid_session}
+        %Token{session_id: id} when is_integer(id) -> {:ok, id}
+        _other -> {:error, :invalid_session}
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+
     test "ignores arms with different bodies" do
       source = ~S"""
       case status do

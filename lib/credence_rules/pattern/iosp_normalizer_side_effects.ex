@@ -1,7 +1,3 @@
-# credence-file:cross_file_duplicate_block — this module is an AST pattern
-#   matcher whose check/2 + Macro.prewalk + build_issue shape is the Rule
-#   contract itself, so the structural duplication is inherent to the form
-#   rather than a smell
 defmodule CredenceRules.Pattern.IospNormalizerSideEffects do
   @moduledoc """
   IOSP rule: a function whose name signals "normalise / parse /
@@ -136,7 +132,7 @@ defmodule CredenceRules.Pattern.IospNormalizerSideEffects do
 
   use CredenceRules.Rule
 
-  alias CredenceRules.{AstKeyword, IospExemptions}
+  alias CredenceRules.{IospExemptions, IospSideEffects}
 
   @hint """
   Two-step fix: lift the I/O into an integration function, then
@@ -174,6 +170,8 @@ defmodule CredenceRules.Pattern.IospNormalizerSideEffects do
     "Process.alive?/info/whereis, :erlang.is_process_alive, Port.info — runtime introspection, can't be lifted without TOCTOU. Per-call exemption: walk continues so unrelated side effects (Repo, HTTP, etc.) in the same body still fire.",
     "Inside Mix.Tasks.* modules — orchestration + I/O IS the point. Auto-skipped."
   ]
+
+  @do_not "Do not move the call into a helper the function calls or swap the name prefix for a synonym such as `convert_`: the transform still does I/O."
 
   @default_normalizer_prefixes ~w(
     normalize_
@@ -233,13 +231,6 @@ defmodule CredenceRules.Pattern.IospNormalizerSideEffects do
     erlang = Keyword.get(opts, :side_effect_erlang_atoms, @default_side_effect_erlang_atoms)
     pure_io_fns = Keyword.get(opts, :pure_io_functions, @default_pure_io_functions)
     io_boundary_suffixes = Keyword.get(opts, :io_boundary_suffixes, @default_io_boundary_suffixes)
-
-    alias_tails =
-      modules
-      |> Enum.map(&alias_tail/1)
-      |> MapSet.new()
-
-    erlang_set = MapSet.new(erlang)
     pure_io_set = MapSet.new(pure_io_fns)
 
     if IospExemptions.mix_task_module?(ast) do
@@ -247,147 +238,37 @@ defmodule CredenceRules.Pattern.IospNormalizerSideEffects do
       # their abstraction, not a smell.
       []
     else
-      collect_findings(ast, prefixes, alias_tails, erlang_set, pure_io_set, io_boundary_suffixes)
+      ast
+      |> IospSideEffects.impure_defs(
+        IospSideEffects.targets(modules, erlang),
+        &normalizer?(&1, prefixes, io_boundary_suffixes),
+        &pure_io_call?(&1, &2, pure_io_set)
+      )
+      |> Enum.map(fn {name, line} -> build_issue(name, line) end)
     end
   end
 
-  defp collect_findings(ast, prefixes, alias_tails, erlang_set, pure_io_set, io_boundary_suffixes) do
-    {_ast, issues} =
-      Macro.prewalk(ast, [], fn
-        {def_kind, _meta, [head, kw]} = node, acc when def_kind in [:def, :defp] and is_list(kw) ->
-          case normalizer_name_and_body(head, kw, prefixes, io_boundary_suffixes) do
-            {name, line, body} ->
-              # Per-call exemption: `has_side_effect_call?/4` skips
-              # Process/Port introspection AND pure-IO calls as it
-              # walks. A whole-function `process_introspection?` gate
-              # here would hide unrelated Repo/HTTP/File calls in
-              # the same body, so the gate is per-call only.
-              if has_side_effect_call?(body, alias_tails, erlang_set, pure_io_set),
-                do: {node, [build_issue(name, line) | acc]},
-                else: {node, acc}
-
-            :no ->
-              {node, acc}
-          end
-
-        node, acc ->
-          {node, acc}
-      end)
-
-    Enum.reverse(issues)
-  end
-
-  defp normalizer_name_and_body({:when, _, [inner, _guard]}, kw, prefixes, io_boundary_suffixes),
-    do: normalizer_name_and_body(inner, kw, prefixes, io_boundary_suffixes)
-
-  defp normalizer_name_and_body({name, meta, params}, kw, prefixes, io_boundary_suffixes)
-       when is_atom(name) and is_list(params) do
+  defp normalizer?({name, _meta, _params}, prefixes, io_boundary_suffixes) do
     name_str = Atom.to_string(name)
 
     cond do
-      String.ends_with?(name_str, "?") ->
-        # Predicate — owned by iosp_predicate_side_effects.
-        :no
-
-      io_boundary_named?(name_str, io_boundary_suffixes) ->
-        # Function name says "this is the I/O boundary" — skip.
-        :no
-
-      Enum.any?(prefixes, &String.starts_with?(name_str, &1)) ->
-        body = AstKeyword.get(kw, :do)
-        {name, Keyword.get(meta, :line), body}
-
-      true ->
-        :no
+      # Predicate — owned by iosp_predicate_side_effects.
+      String.ends_with?(name_str, "?") -> false
+      # Function name says "this is the I/O boundary" — skip.
+      Enum.any?(io_boundary_suffixes, &String.ends_with?(name_str, &1)) -> false
+      true -> Enum.any?(prefixes, &String.starts_with?(name_str, &1))
     end
   end
 
-  defp normalizer_name_and_body({name, meta, nil}, kw, prefixes, io_boundary_suffixes)
-       when is_atom(name) do
-    normalizer_name_and_body({name, meta, []}, kw, prefixes, io_boundary_suffixes)
-  end
-
-  defp normalizer_name_and_body(_, _, _, _), do: :no
-
-  defp io_boundary_named?(name_str, suffixes) do
-    Enum.any?(suffixes, &String.ends_with?(name_str, &1))
-  end
-
-  defp has_side_effect_call?(nil, _alias_tails, _erlang_set, _pure_io_set), do: false
-
-  defp has_side_effect_call?(body, alias_tails, erlang_set, pure_io_set) do
-    {_ast, found?} =
-      Macro.prewalk(body, false, fn
-        _node, true ->
-          {[], true}
-
-        # Aliased call: e.g. `Repo.insert(...)`, `IO.puts(...)`,
-        # `IO.iodata_to_binary(...)`. Multiple skip paths:
-        # - Process/Port introspection (per-call, walk continues)
-        # - IO.ANSI.* (pure escape-string builders)
-        # - pure IO functions (iolist plumbing despite IO namespace)
-        # Anything else under the configured side-effect modules
-        # short-circuits with true.
-        {{:., _, [{:__aliases__, _, segments}, fun]}, _, _} = node, _ ->
-          cond do
-            IospExemptions.introspection_call?(segments, fun) -> {node, false}
-            io_ansi_call?(segments) -> {node, false}
-            pure_io_call?(segments, fun, pure_io_set) -> {node, false}
-            alias_matches?(segments, alias_tails) -> {node, true}
-            true -> {node, false}
-          end
-
-        # Bare-atom call: `:ets.lookup(...)`, `:persistent_term.put(...)`.
-        # Sourceror wraps bare atoms as `{:__block__, _, [:ets]}` — unwrap.
-        # `:erlang.is_process_alive/1` skips here too (per-call, same
-        # as the aliased Process.alive? case).
-        {{:., _, [erl_atom, fun]}, _, _} = node, _ ->
-          cond do
-            IospExemptions.introspection_erlang_call?(erl_atom, fun) -> {node, false}
-            erlang_atom?(erl_atom, erlang_set) -> {node, true}
-            true -> {node, false}
-          end
-
-        node, acc ->
-          {node, acc}
-      end)
-
-    found?
-  end
-
-  # `IO.ANSI.*` — all pure (escape-string builders). Match the
-  # last two segments without using `Enum.take/2` with a negative
-  # argument (which has its own anti-pattern rule).
-  defp io_ansi_call?(segs), do: match?([:ANSI, :IO | _], Enum.reverse(segs))
-
-  # `IO.iodata_to_binary` / `IO.iodata_length` / `IO.chardata_to_string`
-  # — pure iolist conversion despite the IO namespace. Trailing-
-  # segment match so `Kernel.IO` or `MyApp.IO` would also exempt
-  # if anyone aliases.
-  defp pure_io_call?(segs, fun, pure_io_set) do
-    List.last(segs) == :IO and MapSet.member?(pure_io_set, fun)
-  end
-
-  defp alias_matches?(segments, alias_tails) do
-    Enum.any?(alias_tails, &tail_matches?(segments, &1))
-  end
-
-  defp tail_matches?(segments, tail_segments) do
-    seg_len = length(segments)
-    tail_len = length(tail_segments)
-
-    seg_len >= tail_len and
-      Enum.drop(segments, seg_len - tail_len) == tail_segments
-  end
-
-  defp erlang_atom?(atom, set) when is_atom(atom), do: MapSet.member?(set, atom)
-  defp erlang_atom?({:__block__, _, [atom]}, set) when is_atom(atom), do: MapSet.member?(set, atom)
-  defp erlang_atom?(_, _), do: false
-
-  defp alias_tail(name) when is_binary(name) do
-    name
-    |> String.split(".")
-    |> Enum.map(&String.to_atom/1)
+  # Calls under the IO namespace that do no I/O:
+  #
+  # - `IO.ANSI.*` — escape-string builders.
+  # - `IO.iodata_to_binary` / `IO.iodata_length` /
+  #   `IO.chardata_to_string` — iolist conversion. Matched on the last
+  #   alias segment, so `MyApp.IO` is exempt too.
+  defp pure_io_call?(segments, fun, pure_io_set) do
+    match?([:ANSI, :IO | _], Enum.reverse(segments)) or
+      (List.last(segments) == :IO and MapSet.member?(pure_io_set, fun))
   end
 
   defp build_issue(name, line) do

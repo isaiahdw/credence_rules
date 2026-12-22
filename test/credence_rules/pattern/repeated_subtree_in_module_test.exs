@@ -193,7 +193,7 @@ defmodule CredenceRules.Pattern.RepeatedSubtreeInModuleTest do
     end
 
     test "flag_logging_idioms: true reports the log shape" do
-      assert [_] = analyze(@logging_branches, flag_logging_idioms: true)
+      assert [_] = analyze(@logging_branches, flag_logging_idioms: true, min_lines: 1)
     end
 
     test "still flags the log shape when it also calls a project module" do
@@ -259,6 +259,283 @@ defmodule CredenceRules.Pattern.RepeatedSubtreeInModuleTest do
       """
 
       assert [_] = analyze_sourceror(source)
+    end
+  end
+
+  describe "multi-clause functions" do
+    test "flags two functions made of the same short clauses" do
+      source = ~S"""
+      defmodule Codes do
+        def to_wire(:active), do: encode(:on)
+        def to_wire(:paused), do: encode(:hold)
+        def to_wire(:closed), do: encode(:off)
+
+        def describe(x), do: inspect(x)
+
+        def to_label(:active), do: encode(:on)
+        def to_label(:paused), do: encode(:hold)
+        def to_label(:closed), do: encode(:off)
+      end
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.meta.line == 2
+      assert issue.meta.functions == 2
+      assert issue.meta.occurrences == 2
+    end
+
+    test "ignores functions whose clauses differ in an atom" do
+      source = ~S"""
+      defmodule Codes do
+        def to_wire(:active), do: encode(:on)
+        def to_wire(:paused), do: encode(:hold)
+        def to_wire(:closed), do: encode(:off)
+
+        def describe(x), do: inspect(x)
+
+        def to_label(:active), do: encode(:on)
+        def to_label(:paused), do: encode(:hold)
+        def to_label(:archived), do: encode(:off)
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+  end
+
+  describe "lookup tables as clauses" do
+    @tables ~S"""
+    defmodule Levels do
+      def to_int(:debug), do: 0
+      def to_int(:info), do: 1
+      def to_int(:warning), do: 2
+      def to_int(:error), do: 3
+      def to_int(:fatal), do: 4
+
+      def describe(x), do: inspect(x)
+
+      def to_text(:debug), do: "dbg"
+      def to_text(:info), do: "inf"
+      def to_text(:warning), do: "wrn"
+      def to_text(:error), do: "err"
+      def to_text(:fatal), do: "ftl"
+    end
+    """
+
+    test "ignores two tables over the same keys" do
+      assert [] = analyze(@tables)
+    end
+
+    test "flag_pure_data_duplicates: true reports them" do
+      assert [_] = analyze(@tables, flag_pure_data_duplicates: true)
+    end
+  end
+
+  describe "runs of adjacent statements" do
+    test "flags a run of short statements shared by two functions" do
+      source = ~S"""
+      defmodule Sync do
+        def push(id) do
+          prepare(id)
+          user = Accounts.fetch(id)
+          plan = Billing.plan_for(user)
+          Audit.record(user, plan)
+          :pushed
+        end
+
+        def pull(id, opts) do
+          user = Accounts.fetch(id)
+          plan = Billing.plan_for(user)
+          Audit.record(user, plan)
+          finish(opts)
+        end
+      end
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.meta.line == 4
+      assert issue.meta.functions == 2
+    end
+
+    test "ignores the same statements when they are not adjacent" do
+      source = ~S"""
+      defmodule Sync do
+        def push(id) do
+          prepare(id)
+          user = Accounts.fetch(id)
+          plan = Billing.plan_for(user)
+          Audit.record(user, plan)
+          :pushed
+        end
+
+        def pull(id, opts) do
+          user = Accounts.fetch(id)
+          finish(opts)
+          plan = Billing.plan_for(user)
+          prepare(id)
+          Audit.record(user, plan)
+        end
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+
+    test "reports two identical bodies once" do
+      source = ~S"""
+      defmodule Sync do
+        def push(id) do
+          user = Accounts.fetch(id)
+          plan = Billing.plan_for(user)
+          Audit.record(user, plan)
+          finish(id)
+        end
+
+        def pull(id) do
+          user = Accounts.fetch(id)
+          plan = Billing.plan_for(user)
+          Audit.record(user, plan)
+          finish(id)
+        end
+      end
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.meta.occurrences == 2
+    end
+  end
+
+  describe "variable reuse" do
+    test "ignores bodies that differ in which variable is reused" do
+      source = ~S"""
+      defmodule Calc do
+        def first(a, b) do
+          combine(scale(a, b), offset(a, :x), offset(b, :y), offset(a, :z))
+        end
+
+        def second(a, b) do
+          combine(scale(a, b), offset(b, :x), offset(a, :y), offset(a, :z))
+        end
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+  end
+
+  describe "check/2 — locating the copies" do
+    @two_functions ~S"""
+    defmodule Users do
+      def actives(users) do
+        users
+        |> Enum.filter(& &1.active)
+        |> Enum.map(& &1.name)
+        |> Enum.uniq()
+        |> Enum.sort()
+      end
+
+      defp pending(users, _opts) do
+        users
+        |> Enum.filter(& &1.active)
+        |> Enum.map(& &1.name)
+        |> Enum.uniq()
+        |> Enum.sort()
+      end
+    end
+    """
+
+    test "names the functions the copies are in" do
+      assert [issue] = analyze(@two_functions, source_path: "lib/users.ex")
+      assert issue.message =~ "across 2 functions: `actives/1`, `pending/2`"
+    end
+
+    test "lists every copy in meta.locations" do
+      assert [issue] = analyze(@two_functions, source_path: "lib/users.ex")
+      assert issue.meta.locations == ["lib/users.ex:3-7", "lib/users.ex:11-15"]
+    end
+
+    test "the message has no line numbers" do
+      assert [issue] = analyze(@two_functions, source_path: "lib/users.ex")
+      assert [shifted] = analyze("\n\n\n" <> @two_functions, source_path: "lib/users.ex")
+
+      assert shifted.meta.line == issue.meta.line + 3
+      assert shifted.message == issue.message
+    end
+  end
+
+  describe "check/2 — size floor" do
+    @one_liners ~S"""
+    defmodule Releases do
+      def purge(release) do
+        log(release)
+        Release.delete(release, force: true) |> Repo.delete!() |> Audit.record(:purge, by: :system)
+      end
+
+      def retire(release) do
+        notify(release)
+        Release.delete(release, force: true) |> Repo.delete!() |> Audit.record(:purge, by: :system)
+      end
+    end
+    """
+
+    test "does not flag a one-line expression under 30 nodes written in two functions" do
+      assert [] = analyze(@one_liners)
+    end
+
+    test "min_lines: 1 reports it" do
+      assert [issue] = analyze(@one_liners, min_lines: 1)
+      assert issue.meta.size < 30
+    end
+
+    test "flags a one-line expression of 30 nodes or more" do
+      source = ~S"""
+      defmodule Report do
+        def first(a, b, c) do
+          log(a)
+          Enum.zip([Enum.map(a, &f/1), Enum.map(b, &g/1), Enum.map(c, &h/1)]) |> Enum.map(&Tuple.to_list/1) |> Enum.map(&Enum.sum/1) |> Enum.reject(&(&1 == 0)) |> Enum.sort(:desc) |> Enum.take(10)
+        end
+
+        def second(a, b, c) do
+          warn(a)
+          Enum.zip([Enum.map(a, &f/1), Enum.map(b, &g/1), Enum.map(c, &h/1)]) |> Enum.map(&Tuple.to_list/1) |> Enum.map(&Enum.sum/1) |> Enum.reject(&(&1 == 0)) |> Enum.sort(:desc) |> Enum.take(10)
+        end
+      end
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.meta.size >= 30
+    end
+  end
+
+  describe "check/2 — one function called with different arguments" do
+    defp modal(hide_classes) do
+      """
+      defmodule Modal do
+        def show(js, id) do
+          JS.show(js, to: id)
+          |> JS.transition(
+            {"ease-out duration-200", "opacity-0", "opacity-100"},
+            to: "##{"\#{id}"}-container"
+          )
+        end
+
+        def hide(js, id) do
+          JS.hide(js, to: id)
+          |> JS.transition(
+            #{hide_classes},
+            to: "##{"\#{id}"}-container"
+          )
+        end
+      end
+      """
+    end
+
+    test "ignores two call sites that pass different data" do
+      assert [] = analyze(modal(~S|{"ease-in duration-200", "opacity-100", "opacity-0"}|), min_lines: 1)
+    end
+
+    test "flags two call sites that pass the same data" do
+      assert [_] = analyze(modal(~S|{"ease-out duration-200", "opacity-0", "opacity-100"}|), min_lines: 1)
     end
   end
 end

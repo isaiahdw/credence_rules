@@ -1,7 +1,8 @@
 defmodule CredenceRules.Pattern.PathExpandPriv do
   @moduledoc """
   Release-correctness rule: `Path.expand` applied to a `:code.priv_dir/1`
-  result is fragile in releases.
+  result is fragile in releases, and so is reaching `priv/` from
+  `__DIR__` at runtime.
 
   `:code.priv_dir(:my_app)` already returns an absolute path inside the
   release's `_build/.../lib/<app>/priv` directory. Calling `Path.expand`
@@ -35,6 +36,24 @@ defmodule CredenceRules.Pattern.PathExpandPriv do
   - `Path.expand(x, :code.priv_dir(:my_app))` (priv_dir as base)
   - `Path.expand(:code.priv_dir(:my_app) <> "/foo")` (priv_dir in path)
 
+  ## `priv/` relative to `__DIR__`
+
+  `__DIR__` is the directory of the source file on the machine that
+  compiled it. Inside a function, `Path.expand("../priv/x", __DIR__)`
+  therefore points into the build machine's source tree, which a
+  release does not ship.
+
+      # Bad
+      def schema_path, do: Path.expand("../../priv/schema.json", __DIR__)
+
+      # Good
+      def schema_path, do: Application.app_dir(:my_app, "priv/schema.json")
+
+  Flagged when the call sits inside a `def`/`defp` body, the base is
+  `__DIR__`, and the path is a string literal with a `priv` segment.
+  The same call in a module attribute or the module body runs at
+  compile time, where `__DIR__` is correct, and is not flagged.
+
   ## Why this is an LLM-prone pattern
 
   LLMs reach for `Path.expand` because in many non-release-aware
@@ -44,6 +63,10 @@ defmodule CredenceRules.Pattern.PathExpandPriv do
   """
 
   use CredenceRules.Rule
+
+  @do_not "Do not bind `:code.priv_dir/1` to a variable before `Path.expand/2`, or build the path with `Path.join(__DIR__, \"../priv\")`: it still resolves to the wrong place in a release."
+
+  alias CredenceRules.AstMatch
 
   @impl true
   def priority, do: 470
@@ -70,10 +93,22 @@ defmodule CredenceRules.Pattern.PathExpandPriv do
           {node, acc}
       end)
 
-    issues
+    (issues ++ dir_relative_issues(ast))
     |> Enum.uniq_by(& &1.meta.line)
     |> Enum.sort_by(& &1.meta.line)
   end
+
+  defp dir_relative_issues(ast) do
+    ast
+    |> AstMatch.find("Path.expand(path, __DIR__)",
+      inside: ["def _ do ... end", "defp _ do ... end"]
+    )
+    |> Enum.filter(&priv_segment?(&1.captures.path))
+    |> Enum.map(&build_dir_issue/1)
+  end
+
+  defp priv_segment?(path) when is_binary(path), do: "priv" in Path.split(path)
+  defp priv_segment?(_), do: false
 
   defp path_expand_call?({{:., _, [{:__aliases__, _, [:Path]}, :expand]}, _, _}),
     do: true
@@ -94,6 +129,18 @@ defmodule CredenceRules.Pattern.PathExpandPriv do
       end)
 
     found?
+  end
+
+  defp build_dir_issue(%{line: line, captures: %{path: path}}) do
+    %Issue{
+      rule: :path_expand_priv,
+      message:
+        "`Path.expand(#{inspect(path)}, __DIR__)` inside a function resolves " <>
+          "against the source directory of the build machine, which a release " <>
+          "does not ship. Use `Application.app_dir(:my_app, \"priv/...\")` or " <>
+          "`Path.join(:code.priv_dir(:my_app), \"...\")`.",
+      meta: %{line: line}
+    }
   end
 
   defp build_issue(meta) do

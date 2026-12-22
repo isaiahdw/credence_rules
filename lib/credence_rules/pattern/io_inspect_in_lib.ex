@@ -32,10 +32,15 @@ defmodule CredenceRules.Pattern.IoInspectInLib do
         decode(bin)
       end
 
+  ## Not flagged
+
+  Test files: a file under a `test` directory, a `*_test.exs` file, or
+  a module that uses `ExUnit.Case`.
+
   ## Allowlist
 
-  Mix tasks and dev-only modules (e.g. `lib/mix/tasks/*`) are also
-  flagged today — pass an `:allowed_modules` opt, or suppress with a
+  Mix tasks and dev-only modules (e.g. `lib/mix/tasks/*`) are
+  flagged — pass an `:allowed_modules` opt, or suppress with a
   reason if a CLI tool genuinely wants to print inspected output to
   the user:
 
@@ -46,11 +51,19 @@ defmodule CredenceRules.Pattern.IoInspectInLib do
 
   use CredenceRules.Rule
 
+  @do_not "Do not swap to `IO.puts(inspect(x))` or `dbg/1`: the debugging output still ships in library code."
+
+  alias CredenceRules.TestPath
+
   @impl true
   def priority, do: 290
 
   @impl true
-  def check(ast, _opts) do
+  def check(ast, opts) do
+    if TestPath.test_code?(ast, opts), do: [], else: find_calls(ast)
+  end
+
+  defp find_calls(ast) do
     {_ast, issues} =
       Macro.prewalk(ast, [], fn
         {{:., _, [{:__aliases__, _, [:IO]}, :inspect]}, meta, args} = node, acc

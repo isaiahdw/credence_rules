@@ -87,108 +87,27 @@ defmodule CredenceRules.Pattern.LiveviewDbCallsOutsideMount do
 
   use CredenceRules.Rule
 
-  alias CredenceRules.AstKeyword
+  @do_not "Do not alias the loader under another name or call it through a pass-through wrapper module: the view still does its own data access."
 
-  @default_loaders ~w(Repo HTTPoison Req Finch Tesla Oban)
+  alias CredenceRules.LiveViewModule
 
   @impl true
   def priority, do: 451
 
   @impl true
-  def check(ast, opts) do
-    loaders = Keyword.get(opts, :loader_modules, @default_loaders)
+  def check(ast, opts), do: LiveViewModule.scan(ast, opts, &scan_functions/2)
 
-    {_ast, issues} =
-      Macro.prewalk(ast, [], fn
-        {:defmodule, _meta, [_alias, kw]} = node, acc when is_list(kw) ->
-          case AstKeyword.get(kw, :do) do
-            nil ->
-              {node, acc}
-
-            body ->
-              if liveview_module?(body),
-                do: {node, scan_functions(body, loaders) ++ acc},
-                else: {node, acc}
-          end
-
-        node, acc ->
-          {node, acc}
-      end)
-
-    Enum.reverse(issues)
+  # Every top-level def/defp of the module is in scope — the LiveView
+  # callbacks (handle_event, handle_info, handle_params, render) and
+  # any private helpers — except `mount/3` and `mount/4`, which belong
+  # to `liveview_query_in_mount` (with its `connected?` exemption).
+  # Within a module the last function's issue comes first.
+  defp scan_functions(clauses, loaders) do
+    clauses
+    |> Enum.reject(&match?(%{name: :mount, arity: arity} when arity in [3, 4], &1))
+    |> Enum.flat_map(&flag_if_loader_call(&1.body, &1.name, &1.arity, loaders))
+    |> Enum.reverse()
   end
-
-  defp top_level_statements({:__block__, _, list}), do: list
-  defp top_level_statements(single), do: [single]
-
-  defp liveview_module?(body) do
-    body
-    |> top_level_statements()
-    |> Enum.any?(&liveview_use?/1)
-  end
-
-  defp liveview_use?({:use, _, [{:__aliases__, _, segs}]}) do
-    last = List.last(segs)
-    last == :LiveView or last == :LiveComponent
-  end
-
-  defp liveview_use?({:use, _, [{:__aliases__, _, segs}, opt]}) do
-    last = List.last(segs)
-    last == :LiveView or last == :LiveComponent or live_atom?(opt)
-  end
-
-  defp liveview_use?(_), do: false
-
-  defp live_atom?(:live_view), do: true
-  defp live_atom?(:live_component), do: true
-  defp live_atom?({:__block__, _, [atom]}), do: live_atom?(atom)
-  defp live_atom?(_), do: false
-
-  # Scan every def/defp in the module body. `mount/3` itself is
-  # skipped — `liveview_query_in_mount` covers it (with the
-  # `connected?` exemption). The other LiveView callbacks
-  # (handle_event, handle_info, handle_params, render) and any
-  # private helpers in the module are in scope.
-  defp scan_functions(body, loaders) do
-    body
-    |> top_level_statements()
-    |> Enum.flat_map(fn
-      {def_kind, _meta, [head, kw]} = _node
-      when def_kind in [:def, :defp] and is_list(kw) ->
-        case def_info(head, kw) do
-          {:ok, name, arity, def_body} ->
-            if skip_function?(name, arity) do
-              []
-            else
-              flag_if_loader_call(def_body, name, arity, loaders)
-            end
-
-          :error ->
-            []
-        end
-
-      _ ->
-        []
-    end)
-  end
-
-  defp def_info({:when, _, [inner, _guard]}, kw), do: def_info(inner, kw)
-
-  defp def_info({name, _meta, params}, kw)
-       when is_atom(name) and is_list(params) do
-    {:ok, name, length(params), AstKeyword.get(kw, :do)}
-  end
-
-  # `defp foo, do: …` (no parens, no args) AST'd with `params = nil`.
-  defp def_info({name, _meta, nil}, kw) when is_atom(name) do
-    {:ok, name, 0, AstKeyword.get(kw, :do)}
-  end
-
-  defp def_info(_, _), do: :error
-
-  # mount/3 and mount/4 belong to `liveview_query_in_mount`.
-  defp skip_function?(:mount, arity) when arity in [3, 4], do: true
-  defp skip_function?(_, _), do: false
 
   defp flag_if_loader_call(nil, _name, _arity, _loaders), do: []
 
@@ -204,7 +123,7 @@ defmodule CredenceRules.Pattern.LiveviewDbCallsOutsideMount do
       Macro.prewalk(body, [], fn
         {{:., _, [{:__aliases__, _, segs}, fun]}, _, args} = node, acc
         when is_atom(fun) and is_list(args) ->
-          if loader_match?(segs, loaders),
+          if LiveViewModule.loader_alias?(segs, loaders),
             do: {node, [{segs, fun} | acc]},
             else: {node, acc}
 
@@ -217,11 +136,6 @@ defmodule CredenceRules.Pattern.LiveviewDbCallsOutsideMount do
     |> Enum.map(fn {segs, fun} ->
       "#{Enum.map_join(segs, ".", &Atom.to_string/1)}.#{fun}"
     end)
-  end
-
-  defp loader_match?(segs, loaders) do
-    seg_strings = Enum.map(segs, &Atom.to_string/1)
-    Enum.any?(loaders, fn loader -> loader in seg_strings end)
   end
 
   defp build_issue(name, arity, calls, body) do

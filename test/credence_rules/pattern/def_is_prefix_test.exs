@@ -22,8 +22,43 @@ defmodule CredenceRules.Pattern.DefIsPrefixTest do
       assert issue.message =~ "valid?"
     end
 
-    test "flags `defp` as well" do
-      assert [_] = analyze(~S"defp is_internal?(x), do: x > 0")
+    test "flags `defp` and prints it as `defp`" do
+      assert [issue] = analyze(~S"defp is_internal?(x), do: x > 0")
+      assert issue.message =~ "`defp is_internal?`"
+    end
+
+    test "reports a multi-clause function once, at its first clause" do
+      source = ~S"""
+      def is_admin(%{role: :admin}), do: true
+      def is_admin(%{role: :owner}), do: true
+      def is_admin(_), do: false
+      def is_admin(user, org), do: member?(user, org)
+      """
+
+      assert [first, second] = analyze(source)
+      assert first.meta.line == 1
+      assert second.meta.line == 4
+    end
+
+    test "offers a defguard without the ? and with the function's parameters" do
+      assert [issue] =
+               analyze(~S"def is_adult?(user, limit), do: user.age >= limit and not is_nil(user.name)")
+
+      assert issue.message =~ "`defguard is_adult(user, limit) when …`"
+    end
+
+    test "offers only the ? name when the body is not guard-safe" do
+      assert [issue] = analyze(~S"def is_path?(path), do: File.exists?(path)")
+      assert issue.message =~ "`path?`"
+      refute issue.message =~ "convert to"
+
+      assert [issue] = analyze(~S"def is_fresh(cert), do: cert.not_after > now()")
+      refute issue.message =~ "convert to"
+    end
+
+    test "offers only the ? name for several clauses or a pattern argument" do
+      assert [issue] = analyze(~S"def is_admin(%{role: role}), do: role == :admin")
+      refute issue.message =~ "convert to"
     end
 
     test "flags inside a defmodule" do

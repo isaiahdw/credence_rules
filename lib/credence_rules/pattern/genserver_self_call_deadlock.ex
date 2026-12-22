@@ -36,6 +36,8 @@ defmodule CredenceRules.Pattern.GenServerSelfCallDeadlock do
 
   use CredenceRules.Rule
 
+  @do_not "Do not bind `self()` to a variable, name the module explicitly, or move the call into a helper: the server still calls itself and deadlocks."
+
   @callback_names MapSet.new([
                     :handle_call,
                     :handle_cast,

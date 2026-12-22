@@ -45,6 +45,8 @@ defmodule CredenceRules.Pattern.CaseWithSingleWildcardArm do
 
   use CredenceRules.Rule
 
+  @do_not "Do not rename the wildcard to a named ignore such as `_other`: the single arm still matches everything."
+
   @impl true
   def priority, do: 270
 

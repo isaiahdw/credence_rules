@@ -1,7 +1,3 @@
-# credence-file:repeated_case_arm_body — this module is an AST pattern matcher
-#   whose check/2 + Macro.prewalk + build_issue shape is the Rule contract
-#   itself, so the structural duplication is inherent to the form rather than a
-#   smell
 defmodule CredenceRules.Pattern.NoGenServerCallbackMissingImpl do
   @moduledoc """
   Idiomatic rule: requires `@impl true` (or `@impl GenServer`) on every
@@ -29,8 +25,12 @@ defmodule CredenceRules.Pattern.NoGenServerCallbackMissingImpl do
 
   `init/1`, `handle_call/3`, `handle_cast/2`, `handle_info/2`,
   `handle_continue/2`, `handle_event/4` (gen_statem), `terminate/2`,
-  `code_change/3`, `format_status/2`, `start/2` (Application),
-  `stop/1` (Application).
+  `code_change/3`, `format_status/2`, and, in a module that declares
+  the `Application` behaviour, `start/2` and `stop/1`. In any other
+  module `start/2` and `stop/1` are client API.
+
+  One `@impl` covers every clause of the callback, and it may sit on a
+  bodiless head (`def handle_event(type, content, state, data)`).
 
   ## Bad
 
@@ -76,10 +76,10 @@ defmodule CredenceRules.Pattern.NoGenServerCallbackMissingImpl do
     handle_event: 4,
     terminate: 2,
     code_change: 3,
-    format_status: 2,
-    start: 2,
-    stop: 1
+    format_status: 2
   }
+
+  @application_callback_arities %{start: 2, stop: 1}
 
   @impl true
   def priority, do: 380
@@ -95,7 +95,7 @@ defmodule CredenceRules.Pattern.NoGenServerCallbackMissingImpl do
         # `@impl ...`.
         {:defmodule, _, [_alias, [{:do, body}]]} = node, acc ->
           if behaviour_module?(body),
-            do: {node, scan_module_body(body) ++ acc},
+            do: {node, scan_module_body(body, callbacks(body)) ++ acc},
             else: {node, acc}
 
         node, acc ->
@@ -116,6 +116,19 @@ defmodule CredenceRules.Pattern.NoGenServerCallbackMissingImpl do
     |> top_level_statements()
     |> Enum.any?(&behaviour_declaration?/1)
   end
+
+  defp callbacks(body) do
+    if body |> top_level_statements() |> Enum.any?(&application_declaration?/1),
+      do: Map.merge(@callback_arities, @application_callback_arities),
+      else: @callback_arities
+  end
+
+  defp application_declaration?({:use, _, [arg | _]}), do: application?(arg)
+  defp application_declaration?({:@, _, [{:behaviour, _, [arg]}]}), do: application?(arg)
+  defp application_declaration?(_statement), do: false
+
+  defp application?({:__aliases__, _, [:Application]}), do: true
+  defp application?(_arg), do: false
 
   defp top_level_statements({:__block__, _, list}), do: list
   defp top_level_statements(single), do: [single]
@@ -153,9 +166,9 @@ defmodule CredenceRules.Pattern.NoGenServerCallbackMissingImpl do
   defp unwrap_block({:__block__, _, [inner]}), do: inner
   defp unwrap_block(other), do: other
 
-  defp scan_module_body({:__block__, _, stmts}), do: scan_module_body(stmts)
+  defp scan_module_body({:__block__, _, stmts}, callbacks), do: scan_module_body(stmts, callbacks)
 
-  defp scan_module_body(stmts) when is_list(stmts) do
+  defp scan_module_body(stmts, callbacks) when is_list(stmts) do
     # Walk the module body in order. Track which {name, arity} pairs
     # have already had `@impl` declared on a prior clause — subsequent
     # clauses of the same callback don't need their own `@impl` (the
@@ -169,28 +182,29 @@ defmodule CredenceRules.Pattern.NoGenServerCallbackMissingImpl do
       stmts
       |> Enum.zip([nil | stmts])
       |> Enum.reduce({[], MapSet.new()}, fn {current, prev}, {issues, seen} ->
-        classify_pair(prev, current, seen, issues)
+        classify_pair(prev, current, callbacks, seen, issues)
       end)
 
     Enum.reverse(issues)
   end
 
-  defp scan_module_body(stmt), do: scan_module_body([stmt])
+  defp scan_module_body(stmt, callbacks), do: scan_module_body([stmt], callbacks)
 
   # `current` is a `def`; either record it as seen-with-impl or emit
   # an issue. Predecessor `prev` may be `@impl ...` or another stmt.
   #
-  # Two def shapes to handle:
+  # Three def shapes to handle:
   #   - `def foo(args), do: body`        — head is `{name, _, args}`
   #   - `def foo(args) when g, do: body` — head is `{:when, _, [{name, _, args}, _guard]}`
-  defp classify_pair(prev, {:def, meta, [head, _body]}, seen, issues) do
+  #   - `def foo(args)`                  — a bodiless head, one argument to `def`
+  defp classify_pair(prev, {:def, meta, [head | _body]}, callbacks, seen, issues) do
     case def_name_arity(head) do
-      {name, arity} -> classify_def(prev, meta, name, arity, seen, issues)
+      {name, arity} -> classify_def(prev, meta, {name, arity}, callbacks, seen, issues)
       :other -> {issues, seen}
     end
   end
 
-  defp classify_pair(_prev, _current, seen, issues), do: {issues, seen}
+  defp classify_pair(_prev, _current, _callbacks, seen, issues), do: {issues, seen}
 
   defp def_name_arity({:when, _, [{name, _, args}, _guard]})
        when is_atom(name) and is_list(args),
@@ -201,11 +215,9 @@ defmodule CredenceRules.Pattern.NoGenServerCallbackMissingImpl do
 
   defp def_name_arity(_), do: :other
 
-  defp classify_def(prev, meta, name, arity, seen, issues) do
-    key = {name, arity}
-
+  defp classify_def(prev, meta, {name, arity} = key, callbacks, seen, issues) do
     cond do
-      not callback?(name, arity) ->
+      Map.get(callbacks, name) != arity ->
         {issues, seen}
 
       impl_attr?(prev) ->
@@ -222,8 +234,6 @@ defmodule CredenceRules.Pattern.NoGenServerCallbackMissingImpl do
         {[build_issue(meta, name, arity) | issues], MapSet.put(seen, key)}
     end
   end
-
-  defp callback?(name, arity), do: Map.get(@callback_arities, name) == arity
 
   # `@impl true`, `@impl false`, or `@impl SomeBehaviour`. All three forms
   # parse as `{:@, _, [{:impl, _, [arg]}]}`.

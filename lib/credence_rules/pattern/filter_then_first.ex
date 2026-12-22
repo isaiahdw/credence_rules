@@ -33,6 +33,8 @@ defmodule CredenceRules.Pattern.FilterThenFirst do
   @severity :low
   @confidence :medium
 
+  @do_not "Do not bind the `Enum.filter/2` result to a variable first or take it with `Enum.at(0)`: the whole collection is still scanned and the full list built."
+
   @impl true
   def check(ast, _opts) do
     {_ast, issues} =

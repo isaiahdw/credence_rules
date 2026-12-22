@@ -158,9 +158,8 @@ defmodule CredenceRules.Pattern.UselessTryTest do
     end
   end
 
-  # Regression: Sourceror wraps keyword keys, so `Keyword.has_key?(kw,
-  # :rescue)` on the production-parsed AST returns false even when
-  # rescue is present. Every try/rescue used to fire as useless.
+  # Sourceror wraps keyword keys, so `Keyword.has_key?(kw, :rescue)` on
+  # a Sourceror AST returns false even when rescue is present.
   describe "check/2 — Sourceror-parsed (production path)" do
     test "ignores try / rescue under Sourceror parse" do
       source = ~S"""

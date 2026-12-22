@@ -48,6 +48,8 @@ defmodule CredenceRules.Pattern.CaseDestructureShouldBeFunctionClause do
   5. The `case` subject is a **plain variable** (a parameter), not a
      function call or a transformed expression.
   6. Neither arm carries a `when` guard.
+  7. The destructuring pattern has no pin (`%{^key => value}`). A pin
+     reads another parameter, which a function head cannot do.
 
   ## Relationship to the sibling rules
 
@@ -114,9 +116,12 @@ defmodule CredenceRules.Pattern.CaseDestructureShouldBeFunctionClause do
     "Subject is a function call or transformed value, not a parameter — splitting into heads would duplicate the transform. Not flagged.",
     "Fallback arm does real work (logging, a function call, branching) — it's not a simple miss. Not flagged.",
     "Either arm has a `when` guard — a complex guard can read worse in the head. Not flagged.",
+    "The pattern pins another parameter (`%{^key => value}`) — a head cannot pin. Not flagged.",
     "Pre-work before the case or post-work after it — the case isn't the whole body. Not flagged.",
     "3+ branches are `case_arg_could_be_function_clauses`' domain; a single `_ ->` arm is `case_with_single_wildcard_arm`'."
   ]
+
+  @do_not "Do not rename the wildcard to a named ignore such as `_other`: the function is still a head pattern match written as a `case`."
 
   @def_kinds [:def, :defp, :defmacro, :defmacrop]
 
@@ -202,7 +207,17 @@ defmodule CredenceRules.Pattern.CaseDestructureShouldBeFunctionClause do
 
   # A structural pattern that binds at least one variable — it extracts
   # data, so the shape belongs in the head.
-  defp destructuring?(pattern), do: structural?(pattern) and binds_var?(pattern)
+  defp destructuring?(pattern), do: structural?(pattern) and binds_var?(pattern) and not pins?(pattern)
+
+  defp pins?(pattern) do
+    {_ast, pinned?} =
+      Macro.prewalk(pattern, false, fn
+        {:^, _, [_]} = node, _pinned? -> {node, true}
+        node, pinned? -> {node, pinned?}
+      end)
+
+    pinned?
+  end
 
   defp structural?({:<<>>, _, _}), do: true
   defp structural?({:%{}, _, _}), do: true

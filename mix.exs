@@ -1,7 +1,7 @@
 defmodule CredenceRules.MixProject do
   use Mix.Project
 
-  @version "0.1.0"
+  @version "0.2.0"
   @source_url "https://github.com/isaiahdw/credence_rules"
 
   def project do
@@ -11,6 +11,7 @@ defmodule CredenceRules.MixProject do
       elixir: "~> 1.19",
       start_permanent: false,
       deps: deps(),
+      aliases: aliases(),
       description: description(),
       package: package(),
       source_url: @source_url
@@ -21,9 +22,16 @@ defmodule CredenceRules.MixProject do
     [extra_applications: [:logger]]
   end
 
+  # `mix credence.eval` runs the catalog over the evaluation corpus; see
+  # docs/evaluation.md.
+  defp aliases do
+    ["credence.eval": "run --no-start eval/run.exs"]
+  end
+
   defp deps do
     [
-      {:credence, "~> 0.8.1"},
+      {:credence, github: "Cinderella-Man/credence", ref: "f23400e3250a368773fb8b896335d06fa7bc5a0f"},
+      {:ex_ast, "~> 0.16"},
       {:jason, "~> 1.4"},
       # Direct dep — the cross-file phase parses files via Sourceror.
       # Credence pulls Sourceror transitively, but depending on a
@@ -42,7 +50,7 @@ defmodule CredenceRules.MixProject do
     [
       licenses: ["MIT"],
       links: %{"GitHub" => @source_url},
-      files: ~w(lib mix.exs README.md LICENSE .formatter.exs)
+      files: ~w(lib docs mix.exs README.md CHANGELOG.md usage-rules.md LICENSE .formatter.exs)
     ]
   end
 end

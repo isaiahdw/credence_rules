@@ -59,85 +59,33 @@ defmodule CredenceRules.Pattern.TaskAwaitInGenServerCallback do
 
   use CredenceRules.Rule
 
-  @callback_names MapSet.new([
-                    :handle_call,
-                    :handle_cast,
-                    :handle_info,
-                    :handle_continue,
-                    :handle_event,
-                    :init,
-                    :terminate
-                  ])
+  @do_not "Do not move the await into a helper function or `receive` the task reply by hand: the callback still blocks the mailbox until the task finishes."
+
+  alias CredenceRules.OtpModule
+
+  @callback_names [
+    :handle_call,
+    :handle_cast,
+    :handle_info,
+    :handle_continue,
+    :handle_event,
+    :init,
+    :terminate
+  ]
 
   @flagged_funs MapSet.new([:await, :await_many, :yield, :yield_many])
 
   @impl true
   def priority, do: 480
 
+  # A plain module with a `def handle_info(...)` has no mailbox to
+  # block, so only process modules are scanned.
   @impl true
-  def check(ast, _opts) do
-    # Same guard as `sleep_in_genserver_callback`: only walk modules
-    # that actually `use GenServer`. A plain module with a `def
-    # handle_info(...)` has no mailbox to block.
-    {_ast, issues} =
-      Macro.prewalk(ast, [], fn
-        {:defmodule, _meta, [_alias, [{:do, body}]]} = node, acc ->
-          if uses_genserver?(body),
-            do: {node, scan_module(body) ++ acc},
-            else: {node, acc}
+  def check(ast, _opts), do: OtpModule.scan_callbacks(ast, @callback_names, &scan_for_task_wait/1)
 
-        node, acc ->
-          {node, acc}
-      end)
-
-    issues
-    |> Enum.uniq_by(& &1.meta.line)
-    |> Enum.sort_by(& &1.meta.line)
-  end
-
-  defp uses_genserver?(body) do
-    stmts =
-      case body do
-        {:__block__, _, list} -> list
-        single -> [single]
-      end
-
-    Enum.any?(stmts, fn
-      {:use, _, [{:__aliases__, _, [m]}]} when m in [:GenServer, :GenStage] -> true
-      {:use, _, [{:__aliases__, _, [m]}, _]} when m in [:GenServer, :GenStage] -> true
-      _ -> false
-    end)
-  end
-
-  defp scan_module(body) do
-    {_ast, issues} =
-      Macro.prewalk(body, [], fn node, acc ->
-        case maybe_callback_body(node) do
-          {:ok, def_body} -> {node, scan_body(def_body) ++ acc}
-          :other -> {node, acc}
-        end
-      end)
-
-    Enum.reverse(issues)
-  end
-
-  defp maybe_callback_body({kind, _, [head, [{:do, body}]]})
-       when kind in [:def, :defp] do
-    name =
-      case head do
-        {:when, _, [{name, _, _args}, _guard]} when is_atom(name) -> name
-        {name, _, _args} when is_atom(name) -> name
-        _ -> nil
-      end
-
-    if name && MapSet.member?(@callback_names, name),
-      do: {:ok, body},
-      else: :other
-  end
-
-  defp maybe_callback_body(_), do: :other
-
-  defp scan_body(body) do
+  # Returns the issues last call first, so the last flagged call on a
+  # line is the one reported for it.
+  defp scan_for_task_wait(body) do
     {_ast, issues} =
       Macro.prewalk(body, [], fn
         {{:., _, [{:__aliases__, _, [:Task]}, fun]}, meta, args} = node, acc
@@ -154,7 +102,7 @@ defmodule CredenceRules.Pattern.TaskAwaitInGenServerCallback do
           {node, acc}
       end)
 
-    Enum.reverse(issues)
+    issues
   end
 
   defp build_issue(meta, fun, args_len) do

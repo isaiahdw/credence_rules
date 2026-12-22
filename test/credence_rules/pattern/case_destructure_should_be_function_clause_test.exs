@@ -88,6 +88,20 @@ defmodule CredenceRules.Pattern.CaseDestructureShouldBeFunctionClauseTest do
   end
 
   describe "check/2 — not flagged" do
+    test "pattern that pins another parameter" do
+      source = ~S"""
+      defp settings(params, key) do
+        case params do
+          %{^key => %{} = settings} -> settings
+          _ -> %{}
+        end
+      end
+      """
+
+      assert [] = analyze(source)
+      assert [_] = analyze(String.replace(source, "^key", ":sso"))
+    end
+
     test "3+ branches (case_arg_could_be_function_clauses' domain)" do
       source = ~S"""
       def handle(event) do

@@ -1,9 +1,8 @@
 defmodule CredenceRules.EnumChain do
   @moduledoc """
   Shared detector for the "`Enum` producer feeding a wasteful consumer"
-  rules (`sort_then_take_first`, `filter_then_count`,
-  `filter_then_first`). Each is the same shape — a producing `Enum.*`
-  call whose whole result is then collapsed by a consumer that a
+  rules (`sort_then_take_first`, `filter_then_first`). Each is the
+  same shape — a producing `Enum.*` call whose whole result is then collapsed by a consumer that a
   single-pass `Enum` function does directly.
 
   Handles both spellings:

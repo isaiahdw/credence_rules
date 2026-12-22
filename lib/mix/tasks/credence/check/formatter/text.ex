@@ -7,6 +7,7 @@ defmodule Mix.Tasks.Credence.Check.Formatter.Text do
   """
 
   alias CredenceRules.Category
+  alias Mix.Tasks.Credence.Check.Formatter.Scope
 
   @spec render(map()) :: String.t()
   def render(%{issues: issues, files: files, score: score, strict?: strict?} = report) do
@@ -16,10 +17,12 @@ defmodule Mix.Tasks.Credence.Check.Formatter.Text do
 
     IO.iodata_to_binary([
       header(length(files), strict?),
+      Scope.text_line(report),
       "\n",
       issues_section(issues, new_issues),
       "\n",
-      summary_section(score, baseline_status, new_issues, baselined_issues)
+      summary_section(score, baseline_status, new_issues, baselined_issues),
+      Scope.text_line(report)
     ])
   end
 
@@ -31,7 +34,7 @@ defmodule Mix.Tasks.Credence.Check.Formatter.Text do
   defp issues_section([], _new_issues), do: ""
 
   defp issues_section(issues, new_issues) do
-    new_keys = MapSet.new(new_issues, &issue_key/1)
+    new_keys = MapSet.new(new_issues, &CredenceRules.Finding.key/1)
 
     issues
     |> Enum.group_by(& &1.path)
@@ -44,7 +47,7 @@ defmodule Mix.Tasks.Credence.Check.Formatter.Text do
           advisory_tag = if CredenceRules.advisory?(rule), do: " (advisory)", else: ""
 
           baseline_tag =
-            if MapSet.member?(new_keys, issue_key(entry)), do: "", else: " (baselined)"
+            if MapSet.member?(new_keys, CredenceRules.Finding.key(entry)), do: "", else: " (baselined)"
 
           # severity + confidence — show the dimensions inline so
           # reviewers can tell whether a finding is "definitely
@@ -60,13 +63,6 @@ defmodule Mix.Tasks.Credence.Check.Formatter.Text do
       [header | lines]
     end)
   end
-
-  # Baselined-display key: use the stable fingerprint when present
-  # (the analyser attaches it), otherwise compute it on the fly.
-  # Matches Baseline.diff/2's matching shape — formatter labels
-  # can't disagree with the baseline gate's verdict.
-  defp issue_key(%{fingerprint: fp}) when is_binary(fp), do: fp
-  defp issue_key(issue), do: CredenceRules.Finding.fingerprint(issue)
 
   # `S:high C:medium` style tag, or empty if either dimension is
   # missing (resilient for hand-built issue maps in older tests).
@@ -84,7 +80,7 @@ defmodule Mix.Tasks.Credence.Check.Formatter.Text do
 
     ═══ Summary ═══
       Files: #{totals.files}    Lines: #{totals.lines}    Quality Score: #{format_pct(overall)}
-      Findings: #{totals.issues} (#{totals.boundary} boundary, #{totals.advisory} advisory) — #{totals.weighted_findings} weighted
+      Findings: #{totals.issues} (#{totals.boundary} boundary, #{totals.advisory} advisory) — #{totals.weighted_findings} weighted#{per_kloc_line(score.per_kloc)}
 
     """
 
@@ -116,6 +112,11 @@ defmodule Mix.Tasks.Credence.Check.Formatter.Text do
 
   defp baseline_summary({:loaded, _path}, new, baselined),
     do: " vs baseline: #{length(new)} new, #{length(baselined)} baselined."
+
+  defp per_kloc_line(nil), do: ""
+
+  defp per_kloc_line(%{findings: findings, weighted: weighted}),
+    do: "\n  Per 1,000 lines: #{findings} findings, #{weighted} weighted"
 
   defp format_pct(value) when is_float(value) do
     :io_lib.format("~5.1f%", [value]) |> IO.iodata_to_binary() |> String.trim_leading()

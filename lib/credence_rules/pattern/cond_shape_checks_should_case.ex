@@ -61,10 +61,17 @@ defmodule CredenceRules.Pattern.CondShapeChecksShouldCase do
      via `is_*` predicates or `Map.has_key?` / similar
   2. At least one branch's body extracts FROM that same value
 
+  A compound condition counts when every operand of `and` is about
+  that one value: `is_map(value) and Map.has_key?(value, :id)`,
+  `is_binary(value) and byte_size(value) > 0`.
+
   ## NOT flagged
 
   - `cond` branches with unrelated boolean conditions (the
     canonical `cond` use case)
+  - Branches that combine the shape test with a condition on another
+    variable (`type == :array and is_list(value)`): the branch
+    dispatches on two values, which one `case` subject does not carry
   - Pure predicate `cond` (`score > 90 -> :excellent`) — no
     shape testing, no extraction
   - Single shape-check branch — too small to confidently
@@ -183,13 +190,33 @@ defmodule CredenceRules.Pattern.CondShapeChecksShouldCase do
     do: {:ok, target}
 
   defp shape_test_target({:and, _, [left, right]}) do
-    case shape_test_target(left) do
-      {:ok, t} -> {:ok, t}
-      :no -> shape_test_target(right)
+    case {shape_test_target(left), shape_test_target(right)} do
+      {{:ok, target}, {:ok, other}} -> if normalize(target) == normalize(other), do: {:ok, target}, else: :no
+      {{:ok, target}, :no} -> if only_reads?(right, target), do: {:ok, target}, else: :no
+      {:no, {:ok, target}} -> if only_reads?(left, target), do: {:ok, target}, else: :no
+      {:no, :no} -> :no
     end
   end
 
   defp shape_test_target(_), do: :no
+
+  # True if every variable in `expr` is the tested value: the condition
+  # is about that value alone, so a `case` on it can carry the test as
+  # a guard.
+  defp only_reads?(expr, target) do
+    normalized = normalize(target)
+
+    {_ast, others?} =
+      Macro.prewalk(expr, false, fn
+        {name, _, ctx} = node, others? when is_atom(name) and is_atom(ctx) ->
+          {node, others? or normalize(node) != normalized}
+
+        node, others? ->
+          {node, others?}
+      end)
+
+    not others?
+  end
 
   defp body_extracts_from?(body, target) do
     normalized = normalize(target)

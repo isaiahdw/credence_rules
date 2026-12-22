@@ -28,31 +28,46 @@ defmodule CredenceRules.Pattern.StepComment do
         |> save()
       end
 
+  ## Detection
+
+  A comment that starts with `Step`, `step` or `STEP` followed by a
+  number: `# Step 1: …`, `# step 2 - …`, `# STEP 3`. Prose that merely
+  begins with the word ("step and repeat until …") is not a step label.
+
+  Test code is skipped — a file under a `test` directory or named
+  `*_test.exs`. The numbered phases of an end-to-end test label a
+  protocol flow and do not want to be separate functions.
+
   Ported from
   [`ExSlop.Check.Readability.StepComment`](https://hex.pm/packages/ex_slop).
   """
 
   use CredenceRules.Rule
 
-  @prefixes ["STEP ", "Step ", "step "]
+  @do_not "Do not reword the marker to `# First:` or `# 1.`: the function still narrates numbered steps instead of naming them."
+
+  alias CredenceRules.TestPath
+
+  @step_label ~r/^(STEP|Step|step)\s+\d+\b/
 
   @impl true
   def priority, do: 300
 
   @impl true
   def check(_ast, opts) do
-    source = Keyword.get(opts, :source, "")
-
-    source
-    |> CredenceRules.CommentScan.extract()
-    |> Enum.flat_map(fn %{line: line_no, body: body} ->
-      if step_comment?(body), do: [build_issue(line_no, body)], else: []
-    end)
+    if TestPath.test_file?(opts) do
+      []
+    else
+      opts
+      |> Keyword.get(:source, "")
+      |> CredenceRules.CommentScan.extract()
+      |> Enum.flat_map(fn %{line: line_no, body: body} ->
+        if step_comment?(body), do: [build_issue(line_no, body)], else: []
+      end)
+    end
   end
 
-  defp step_comment?(body) do
-    Enum.any?(@prefixes, &String.starts_with?(body, &1))
-  end
+  defp step_comment?(body), do: Regex.match?(@step_label, body)
 
   defp build_issue(line_no, body) do
     %Issue{

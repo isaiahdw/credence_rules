@@ -32,6 +32,8 @@ defmodule CredenceRules.Pattern.AssertEnumAll do
 
   use CredenceRules.Rule
 
+  @do_not "Do not pipe into `Enum.all?/2`, bind its result to a variable, or compare it with `== true`: the failure still does not name the element."
+
   @impl true
   def priority, do: 230
 

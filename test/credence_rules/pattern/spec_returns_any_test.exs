@@ -152,6 +152,12 @@ defmodule CredenceRules.Pattern.SpecReturnsAnyTest do
       assert [] = analyze(source)
     end
 
+    test "ignores a function that returns what its function argument returns" do
+      assert [] = analyze("@spec with_log(String.t(), (-> term())) :: term()")
+      assert [] = analyze("@spec temporarily_register(pid(), atom(), (... -> any())) :: any()")
+      assert [_] = analyze("@spec each(list(), (term() -> :ok)) :: any()")
+    end
+
     test "ignores plain @doc" do
       source = ~S"""
       defmodule MyApp.M do

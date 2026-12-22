@@ -172,12 +172,7 @@ defmodule CredenceRules.Baseline do
     end
   end
 
-  defp v2_key(%{fingerprint: fp}) when is_binary(fp), do: {:v2, fp}
-
-  defp v2_key(finding) do
-    # Compute on the fly when not pre-baked (test inputs).
-    {:v2, Finding.fingerprint(finding)}
-  end
+  defp v2_key(finding), do: {:v2, Finding.key(finding)}
 
   defp v1_key(%{path: path, rule: rule, line: line}) do
     {:v1, relative(path), normalize_rule(rule), line}

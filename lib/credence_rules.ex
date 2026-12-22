@@ -10,7 +10,10 @@ defmodule CredenceRules do
 
       defp deps do
         [
-          {:credence, "~> 0.5", only: [:dev, :test], runtime: false},
+          {:credence,
+           github: "Cinderella-Man/credence",
+           ref: "f23400e3250a368773fb8b896335d06fa7bc5a0f",
+           only: [:dev, :test], runtime: false},
           {:credence_rules, git: "https://github.com/isaiahdw/credence_rules.git",
            only: [:dev, :test], runtime: false}
         ]
@@ -42,7 +45,6 @@ defmodule CredenceRules do
   @cross_file_behaviour_module "Elixir.CredenceRules.CrossFile.Rule"
 
   @advisory_rules MapSet.new([
-                    :anonymous_fn_capture_wrap,
                     :assert_enum_all,
                     :assert_match_question,
                     :atom_interpolation,
@@ -53,14 +55,17 @@ defmodule CredenceRules do
                     :case_destructure_should_be_function_clause,
                     :case_with_single_wildcard_arm,
                     :cond_shape_checks_should_case,
+                    :conditional_assertion,
                     :cross_file_duplicate_block,
+                    :cross_file_near_duplicate,
                     :def_is_prefix,
                     :doc_false_on_public_function,
                     :empty_map_pattern_as_shape_claim,
                     :enum_each_assigned,
                     :enum_into_for_map_new,
+                    :failure_as_success,
+                    :false_success_error,
                     :fat_controller,
-                    :filter_then_count,
                     :filter_then_first,
                     :flat_map_filter,
                     :genserver_handle_call_explosion,
@@ -80,7 +85,6 @@ defmodule CredenceRules do
                     :magic_timeout_literal,
                     :manager_service_module_name,
                     :map_has_key_then_get,
-                    :map_into_literal,
                     :match_test_then_extract,
                     :module_instability,
                     :module_that_re_exports_only,
@@ -100,9 +104,7 @@ defmodule CredenceRules do
                     :process_sleep_in_test,
                     :raise_without_module,
                     :real_external_client_in_test,
-                    :redundant_boolean_if,
                     :reduce_as_map,
-                    :reduce_map_put,
                     :repeated_case_arm_body,
                     :repeated_subtree_in_function,
                     :repeated_subtree_in_module,
@@ -115,13 +117,17 @@ defmodule CredenceRules do
                     :spec_returns_any,
                     :stale_reference_comment,
                     :step_comment,
+                    :stub_function,
                     :tagged_tuple_elem_access,
+                    :test_name_body_mismatch,
                     :truthy_access_reused_in_body,
                     :try_rescue_with_safe_alternative,
                     :unaliased_module_use,
                     :unsafe_assertive_match_on_fallible_result,
                     :useless_try,
+                    :vacuous_test,
                     :vague_test_name,
+                    :weak_type_assertion,
                     :wildcard_import,
                     :with_complex_else,
                     :with_identity_do,
@@ -331,6 +337,7 @@ defmodule CredenceRules do
   # vs `[duplicate_block:_]`).
   @cross_file_overrides %{
     duplicate_block: :cross_file_duplicate_block,
+    near_duplicate: :cross_file_near_duplicate,
     circular_dependency: :circular_module_dependency
   }
 

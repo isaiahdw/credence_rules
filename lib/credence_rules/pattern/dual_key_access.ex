@@ -55,6 +55,10 @@ defmodule CredenceRules.Pattern.DualKeyAccess do
 
   use CredenceRules.Rule
 
+  @do_not "Do not swap to `Map.get(m, :k) || Map.get(m, \"k\")`, `Map.get(m, :k, m[\"k\"])` or a helper that tries both keys: the data is still not normalized at the boundary."
+
+  @supersedes [:non_assertive_map_access]
+
   @impl true
   def priority, do: 380
 
@@ -107,6 +111,9 @@ defmodule CredenceRules.Pattern.DualKeyAccess do
   defp strip_meta({head, _meta, children}) when is_list(children) do
     {strip_meta(head), [], Enum.map(children, &strip_meta/1)}
   end
+
+  defp strip_meta({name, _meta, context}) when is_atom(name) and is_atom(context),
+    do: {name, [], context}
 
   defp strip_meta({a, b}), do: {strip_meta(a), strip_meta(b)}
   defp strip_meta(list) when is_list(list), do: Enum.map(list, &strip_meta/1)

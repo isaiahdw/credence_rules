@@ -138,6 +138,35 @@ defmodule CredenceRules.Pattern.IospMixedFunctionTest do
       assert [] = analyze(source)
     end
 
+    test "counts standard library module calls, not Erlang or local calls" do
+      body = fn fetch, check, start ->
+        """
+        def start(_type, _args) do
+          if #{fetch}("PORT") do
+            case #{check}(Extra) do
+              true ->
+                if #{start}(children(), strategy: :one_for_one) do
+                  cond do
+                    ready?() -> :ok
+                    true -> :error
+                  end
+                end
+
+              false ->
+                :error
+            end
+          end
+        end
+        """
+      end
+
+      assert [issue] = analyze(body.("System.get_env", "Code.ensure_loaded?", "Supervisor.start_link"))
+      assert issue.meta.user_calls == 3
+      assert issue.message =~ "3 module calls"
+
+      assert [] = analyze(body.(":os.getenv", ":code.ensure_loaded", "start_link"))
+    end
+
     test "ignores a flat protocol parser (single dispatch, linear steps)" do
       # The whole body is one top-level `case`; its happy arm runs the
       # protocol steps top-to-bottom. 4 user calls + 3 control-flow, but
@@ -297,6 +326,31 @@ defmodule CredenceRules.Pattern.IospMixedFunctionTest do
       """
 
       assert [_] = analyze(source)
+    end
+  end
+
+  describe "check/2 — test code" do
+    test "does NOT flag a helper in a test file, and flags the same body in lib" do
+      source = ~S"""
+      defmodule MyApp.DeployTest do
+        defp deploy(args) do
+          Foo.parse(args)
+          Bar.validate(args)
+          Baz.persist(args)
+
+          case Foo.config() do
+            {:ok, cfg} -> if cfg.enabled?, do: Bar.go(cfg), else: :skip
+            :error -> :error
+          end
+
+          if some_flag(), do: Foo.cleanup(), else: :ok
+        end
+      end
+      """
+
+      assert [] = analyze(source, source_path: "test/my_app/deploy_test.exs")
+      assert [] = analyze(source, source_path: "test/support/deploy_helpers.ex")
+      assert [_] = analyze(source, source_path: "lib/my_app/deploy.ex")
     end
   end
 end

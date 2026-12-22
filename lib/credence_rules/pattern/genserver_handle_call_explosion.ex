@@ -167,6 +167,8 @@ defmodule CredenceRules.Pattern.GenserverHandleCallExplosion do
     "State machines (gen_statem-like) where each handle_call clause is a transition for one logical state. Splitting would mean threading state through every transition."
   ]
 
+  @do_not "Do not fold the clauses into one `handle_call/3` with a `case`, or forward them to private clauses in the same module: every caller still serialises through one mailbox."
+
   @default_max 8
   @default_max_per_instance 16
   @default_max_read_bypass 16

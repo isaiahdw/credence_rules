@@ -117,5 +117,36 @@ defmodule CredenceRules.Pattern.StaleReferenceCommentTest do
       assert [] = analyze("# persistent-term key used to publish udp_pid to callers\n:ok")
       assert [] = analyze("# the buffer used to stage outbound frames\n:ok")
     end
+
+    test "ignores removed / added / fixed in prose about runtime behaviour" do
+      assert [] = analyze("# A page removed from a subdomain stays cached\n:ok")
+      assert [] = analyze("# rows have to be removed by hand\n:ok")
+      assert [] = analyze("# Organizations can only be added by a transfer.\n:ok")
+      assert [] = analyze("# The session snapshot is fixed when the socket connects\n:ok")
+      assert [] = analyze("# Key should now be removed from session\n:ok")
+    end
+
+    test "flags removed / added / fixed followed by a reference" do
+      assert [_] = analyze("# removed in 2.0\n:ok")
+      assert [_] = analyze("# the nil branch was added in PR 12\n:ok")
+      assert [_] = analyze("# fixed by commit abc1234\n:ok")
+    end
+
+    test "ignores `it used to <verb>` about a domain object" do
+      assert [] = analyze("# the handle may still point at the account it used to name\n:ok")
+    end
+
+    test "flags `we used to` and `it used to <code action>`" do
+      assert [_] = analyze("# We used to start epmd on application boot\n:ok")
+      assert [_] = analyze("# it used to raise on an empty list\n:ok")
+    end
+
+    test "ignores `the previously <participle>` describing a noun" do
+      assert [] = analyze("# for handling the previously sent change messages\n:ok")
+    end
+
+    test "flags `previously <verb>` as a statement" do
+      assert [_] = analyze("# previously sent the whole payload\n:ok")
+    end
   end
 end

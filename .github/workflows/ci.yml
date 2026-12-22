@@ -52,7 +52,10 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      # Full history: changed-code mode diffs against the merge base.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: erlef/setup-beam@v1
         with:
@@ -62,9 +65,23 @@ jobs:
       - name: Install deps
         run: mix deps.get
 
-      # Eat our own dog food: run the rule catalog against this project's
-      # own `lib/`. No baseline — `--strict` fails on any boundary
-      # finding. If a PR adds a boundary finding, the right answer is
-      # to fix the code, not pin the finding.
-      - name: Self-check (zero boundary findings)
-        run: mix credence.check --paths lib --strict --format github
+      - name: Check formatting
+        run: mix format --check-formatted
+
+      # `usage-rules.md` is generated from the rule moduledocs.
+      - name: usage-rules.md is up to date
+        run: mix credence.usage_rules --check
+
+      # Run the catalog against this project's own `lib/` and `test/`.
+      # No baseline: `--strict` fails on any gating finding, and the
+      # fix is to change the code, not to pin the finding.
+      - name: Self-check (whole project)
+        run: mix credence.check --strict --format github
+
+      # On a pull request, also gate the changed lines, and fail on any
+      # `# credence:` directive the branch adds.
+      - name: Self-check (changed code, no new suppressions)
+        if: github.event_name == 'pull_request'
+        run: >
+          mix credence.check --changed --base "origin/${{ github.base_ref }}"
+          --strict --strict-suppressions --format github

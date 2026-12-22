@@ -100,93 +100,28 @@ defmodule CredenceRules.Pattern.LiveviewQueryInMount do
 
   use CredenceRules.Rule
 
-  alias CredenceRules.AstKeyword
+  @do_not "Do not move the query into a helper or context function that `mount/3` still calls unguarded: it still runs on both the HTTP render and the socket connect."
 
-  @default_loaders ~w(Repo HTTPoison Req Finch Tesla Oban)
+  alias CredenceRules.LiveViewModule
 
   @impl true
   def priority, do: 450
 
   @impl true
-  def check(ast, opts) do
-    loaders = Keyword.get(opts, :loader_modules, @default_loaders)
+  def check(ast, opts), do: LiveViewModule.scan(ast, opts, &scan_mounts/2)
 
-    {_ast, issues} =
-      Macro.prewalk(ast, [], fn
-        {:defmodule, _meta, [_alias, kw]} = node, acc when is_list(kw) ->
-          case AstKeyword.get(kw, :do) do
-            nil ->
-              {node, acc}
-
-            body ->
-              if liveview_module?(body),
-                do: {node, scan_mounts(body, loaders) ++ acc},
-                else: {node, acc}
-          end
-
-        node, acc ->
-          {node, acc}
-      end)
+  # One issue per offending top-level public `mount/3` / `mount/4`
+  # clause. Within a module the last clause's issue comes first.
+  defp scan_mounts(clauses, loaders) do
+    issues =
+      for %{kind: :def, name: :mount, arity: arity, meta: meta, body: body} <- clauses,
+          arity in [3, 4],
+          [_ | _] = offenders <- [unguarded_loader_calls(body, loaders)] do
+        build_issue(meta, offenders)
+      end
 
     Enum.reverse(issues)
   end
-
-  defp top_level_statements({:__block__, _, list}), do: list
-  defp top_level_statements(single), do: [single]
-
-  defp liveview_module?(body) do
-    body
-    |> top_level_statements()
-    |> Enum.any?(&liveview_use?/1)
-  end
-
-  # `use Phoenix.LiveView`, `use Phoenix.LiveComponent`, `use MyAppWeb,
-  # :live_view`, `use MyAppWeb, :live_component`.
-  defp liveview_use?({:use, _, [{:__aliases__, _, segs}]}) do
-    last = List.last(segs)
-    last == :LiveView or last == :LiveComponent
-  end
-
-  defp liveview_use?({:use, _, [{:__aliases__, _, segs}, opt]}) do
-    last = List.last(segs)
-    last == :LiveView or last == :LiveComponent or live_atom?(opt)
-  end
-
-  defp liveview_use?(_), do: false
-
-  defp live_atom?(:live_view), do: true
-  defp live_atom?(:live_component), do: true
-  defp live_atom?({:__block__, _, [atom]}), do: live_atom?(atom)
-  defp live_atom?(_), do: false
-
-  defp scan_mounts(body, loaders) do
-    body
-    |> top_level_statements()
-    |> Enum.flat_map(fn
-      {:def, meta, [head, kw]} = _node when is_list(kw) ->
-        with {:ok, name, arity} <- def_head(head),
-             true <- mount_function?(name, arity),
-             {:ok, def_body} <- {:ok, AstKeyword.get(kw, :do)},
-             [_ | _] = offenders <- unguarded_loader_calls(def_body, loaders) do
-          [build_issue(meta, offenders)]
-        else
-          _ -> []
-        end
-
-      _ ->
-        []
-    end)
-  end
-
-  defp def_head({:when, _, [inner, _guard]}), do: def_head(inner)
-
-  defp def_head({name, _meta, params}) when is_atom(name) and is_list(params),
-    do: {:ok, name, length(params)}
-
-  defp def_head(_), do: :error
-
-  defp mount_function?(:mount, arity) when arity in [3, 4], do: true
-  defp mount_function?(_, _), do: false
 
   # Path-sensitive: returns the loader calls that are NOT dominated
   # by a `connected?(_)` check. A loader inside the `do:` arm of
@@ -210,31 +145,15 @@ defmodule CredenceRules.Pattern.LiveviewQueryInMount do
 
   # `if cond do … else … end` and `if cond, do: …, else: …`
   defp walk_for_loaders({:if, _, [cond_ast, branches]}, loaders, under_connected?, acc) do
-    acc = walk_for_loaders(cond_ast, loaders, under_connected?, acc)
-
-    do_branch = branch(branches, :do)
-    else_branch = branch(branches, :else)
-
-    do_under = under_connected? or implies_connected_true?(cond_ast)
-    else_under = under_connected? or implies_connected_false?(cond_ast)
-
-    acc = walk_for_loaders(do_branch, loaders, do_under, acc)
-    walk_for_loaders(else_branch, loaders, else_under, acc)
+    dominates = {&implies_connected_true?/1, &implies_connected_false?/1}
+    walk_branches(cond_ast, branches, loaders, under_connected?, acc, dominates)
   end
 
-  # `unless cond do … else … end` — inverted dominance.
+  # `unless cond do … else … end` — inverted dominance: the else branch
+  # is dominated, the do branch runs "when not connected".
   defp walk_for_loaders({:unless, _, [cond_ast, branches]}, loaders, under_connected?, acc) do
-    acc = walk_for_loaders(cond_ast, loaders, under_connected?, acc)
-
-    do_branch = branch(branches, :do)
-    else_branch = branch(branches, :else)
-
-    # `unless connected?(...)` → else branch is dominated, do branch is "when not connected".
-    do_under = under_connected? or implies_connected_false?(cond_ast)
-    else_under = under_connected? or implies_connected_true?(cond_ast)
-
-    acc = walk_for_loaders(do_branch, loaders, do_under, acc)
-    walk_for_loaders(else_branch, loaders, else_under, acc)
+    dominates = {&implies_connected_false?/1, &implies_connected_true?/1}
+    walk_branches(cond_ast, branches, loaders, under_connected?, acc, dominates)
   end
 
   # `case connected?(...) do; true -> …; false -> … end` — only the
@@ -275,7 +194,7 @@ defmodule CredenceRules.Pattern.LiveviewQueryInMount do
        )
        when is_atom(fun) and is_list(args) do
     acc =
-      if loader_match?(segs, loaders) and not under_connected? do
+      if LiveViewModule.loader_alias?(segs, loaders) and not under_connected? do
         ["#{Enum.map_join(segs, ".", &Atom.to_string/1)}.#{fun}" | acc]
       else
         acc
@@ -312,6 +231,17 @@ defmodule CredenceRules.Pattern.LiveviewQueryInMount do
     end)
   end
 
+  # Walks a conditional: the condition under the enclosing dominance,
+  # then the do and else branches, each also dominated when its
+  # predicate in `{do_dominated?, else_dominated?}` holds for the
+  # condition.
+  defp walk_branches(cond_ast, branches, loaders, under?, acc, {do_dominated?, else_dominated?}) do
+    acc = walk_for_loaders(cond_ast, loaders, under?, acc)
+    do_under? = under? or do_dominated?.(cond_ast)
+    acc = walk_for_loaders(branch(branches, :do), loaders, do_under?, acc)
+    walk_for_loaders(branch(branches, :else), loaders, under? or else_dominated?.(cond_ast), acc)
+  end
+
   defp branch(branches, key) when is_list(branches) do
     Keyword.get(branches, key)
   end
@@ -336,14 +266,6 @@ defmodule CredenceRules.Pattern.LiveviewQueryInMount do
   defp matches_true?(true), do: true
   defp matches_true?({:__block__, _, [true]}), do: true
   defp matches_true?(_), do: false
-
-  # A call's module path matches a loader if ANY segment in the path
-  # equals one of the loader names. `MyApp.Repo` matches `Repo`;
-  # `Req` matches `Req` directly; `HTTPoison.get` matches `HTTPoison`.
-  defp loader_match?(segs, loaders) do
-    seg_strings = Enum.map(segs, &Atom.to_string/1)
-    Enum.any?(loaders, fn loader -> loader in seg_strings end)
-  end
 
   defp build_issue(meta, calls) do
     sample = calls |> Enum.take(3) |> Enum.join(", ")

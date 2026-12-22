@@ -90,6 +90,8 @@ defmodule CredenceRules.Pattern.MixShellOutsideMixTask do
   Skipped when ANY of:
 
   - File's outer `defmodule` is `Mix.Tasks.*`
+  - File is a project definition: it is named `mix.exs` or has
+    `use Mix.Project`. Only Mix evaluates it.
   - File `use ExUnit.Case` / `use ExUnit.CaseTemplate` (Mix is
     available in test mode)
   - Defining module is in the `:allowed_modules` opt (escape
@@ -147,8 +149,11 @@ defmodule CredenceRules.Pattern.MixShellOutsideMixTask do
     "Code wrapped in `if Code.ensure_loaded?(Mix), do: Mix.shell().info(...)` — the rule doesn't detect this guard. Add the module to `:allowed_modules` or accept the finding.",
     "Test files (`use ExUnit.Case` / `use ExUnit.CaseTemplate`) — Mix is available in test mode. Rule auto-skips these.",
     "Mix.Tasks.* modules — rule auto-skips. The Mix task itself is the right place for Mix.shell.",
+    "`mix.exs` and modules with `use Mix.Project` — only Mix evaluates them. Rule auto-skips these.",
     "Libraries that provide BOTH a Mix task and a runtime helper — keep the runtime helper free of Mix and have the task delegate to it."
   ]
+
+  @do_not "Do not call `Mix.Shell.IO` directly, reach `Mix` through an alias, or rename the module under `Mix.Tasks`: the code still needs Mix at runtime in a release."
 
   @impl true
   def priority, do: 480
@@ -166,6 +171,9 @@ defmodule CredenceRules.Pattern.MixShellOutsideMixTask do
       IospExemptions.mix_task_module?(ast) ->
         []
 
+      mix_project?(ast, opts) ->
+        []
+
       TestModule.exunit_file?(ast) ->
         []
 
@@ -175,6 +183,21 @@ defmodule CredenceRules.Pattern.MixShellOutsideMixTask do
       true ->
         collect_findings(ast)
     end
+  end
+
+  defp mix_project?(ast, opts), do: mix_exs?(Keyword.get(opts, :source_path)) or uses_mix_project?(ast)
+
+  defp mix_exs?(path) when is_binary(path), do: Path.basename(path) == "mix.exs"
+  defp mix_exs?(_path), do: false
+
+  defp uses_mix_project?(ast) do
+    {_ast, found?} =
+      Macro.prewalk(ast, false, fn
+        {:use, _, [{:__aliases__, _, [:Mix, :Project]} | _]} = node, _found? -> {node, true}
+        node, found? -> {node, found?}
+      end)
+
+    found?
   end
 
   defp allowed_module?(ast, allowed_modules) do

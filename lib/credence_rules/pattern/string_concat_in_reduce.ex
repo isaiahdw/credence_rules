@@ -50,65 +50,29 @@ defmodule CredenceRules.Pattern.StringConcatInReduce do
 
   use CredenceRules.Rule
 
-  @reduce_funs MapSet.new([:reduce, :reduce_while])
+  @do_not "Do not swap `<>` for interpolation (`\"\#{acc}\#{x}\"`) or move the loop to `for ... reduce:` or recursion: the binary is still copied on every iteration."
+
+  alias CredenceRules.ReduceAccumulator
+
+  @upstream_equivalents [:no_string_concat_in_loop]
 
   @impl true
   def priority, do: 350
 
   @impl true
   def check(ast, _opts) do
-    {_ast, issues} =
-      Macro.prewalk(ast, [], fn
-        {{:., _, [{:__aliases__, _, [:Enum]}, fun]}, meta, args} = node, acc
-        when is_atom(fun) and is_list(args) ->
-          if MapSet.member?(@reduce_funs, fun) and reduce_fn_concats?(args),
-            do: {node, [build_issue(meta) | acc]},
-            else: {node, acc}
-
-        node, acc ->
-          {node, acc}
-      end)
-
-    issues
+    ast
+    |> ReduceAccumulator.calls(&concats?/2)
+    |> Enum.map(&build_issue/1)
     |> Enum.uniq_by(& &1.meta.line)
     |> Enum.sort_by(& &1.meta.line)
   end
 
-  # Look for the lambda arg (last arg of Enum.reduce) and inspect it:
-  # `fn item, acc -> body end`. We want to know whether body uses
-  # `<>` with `acc` as an operand.
-  defp reduce_fn_concats?(args) do
-    Enum.any?(args, &lambda_concats_accumulator?/1)
-  end
+  # `<>` with the accumulator on either side.
+  defp concats?({:<>, _, [lhs, rhs]}, acc_name),
+    do: ReduceAccumulator.var?(lhs, acc_name) or ReduceAccumulator.var?(rhs, acc_name)
 
-  defp lambda_concats_accumulator?({:fn, _, [{:->, _, [[_item, {acc_name, _, ctx}], body]}]})
-       when is_atom(acc_name) and is_atom(ctx) do
-    body_uses_concat_on?(body, acc_name)
-  end
-
-  defp lambda_concats_accumulator?(_), do: false
-
-  # Walks `body` looking for `<>` (`Kernel.<>`) where one side is a
-  # variable reference matching `acc_name`.
-  defp body_uses_concat_on?(body, acc_name) do
-    {_ast, found?} =
-      Macro.prewalk(body, false, fn
-        _node, true ->
-          {[], true}
-
-        # `Kernel.<>` parses as the operator `<>` with two args.
-        {:<>, _, [lhs, rhs]} = node, _ ->
-          {node, var_matches?(lhs, acc_name) or var_matches?(rhs, acc_name)}
-
-        node, acc ->
-          {node, acc}
-      end)
-
-    found?
-  end
-
-  defp var_matches?({name, _, ctx}, name) when is_atom(name) and is_atom(ctx), do: true
-  defp var_matches?(_, _), do: false
+  defp concats?(_node, _acc_name), do: false
 
   defp build_issue(meta) do
     %Issue{
@@ -119,7 +83,7 @@ defmodule CredenceRules.Pattern.StringConcatInReduce do
           "iodata instead: `Enum.reduce(enum, [], fn x, acc -> [acc, x] end) " <>
           "|> IO.iodata_to_binary()`. Or pass iodata directly to sinks that " <>
           "accept it (`:gen_tcp.send`, `File.write`).",
-      meta: %{line: Keyword.get(meta, :line)}
+      meta: ReduceAccumulator.span(meta)
     }
   end
 end

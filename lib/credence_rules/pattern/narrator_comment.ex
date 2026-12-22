@@ -1,7 +1,3 @@
-# credence-file:repeated_subtree_in_module — this module is an AST pattern
-#   matcher whose check/2 + Macro.prewalk + build_issue shape is the Rule
-#   contract itself, so the structural duplication is inherent to the form
-#   rather than a smell
 defmodule CredenceRules.Pattern.NarratorComment do
   @moduledoc """
   Comment rule: flags inline narration in first-person plural ("we") or
@@ -40,12 +36,16 @@ defmodule CredenceRules.Pattern.NarratorComment do
   - Comments that contain an explanation indicator (`because`, `since`,
     `due to`, `avoid`, `prevent`, `otherwise`, `so that`, …) — these
     are WHY-comments doing exactly what we want.
+  - A comment on the line after another comment: it is a sentence
+    inside a paragraph, which the lines around it complete.
 
   Ported from
   [`ExSlop.Check.Readability.NarratorComment`](https://hex.pm/packages/ex_slop).
   """
 
   use CredenceRules.Rule
+
+  @do_not "Do not rephrase the opener (`# We now ...`, `# This ...`) or pad the comment: it still restates the next line."
 
   @narrator_starts [
     "Here we",
@@ -92,10 +92,13 @@ defmodule CredenceRules.Pattern.NarratorComment do
   def check(_ast, opts) do
     source = Keyword.get(opts, :source, "")
 
-    source
-    |> CredenceRules.CommentScan.extract()
-    |> Enum.flat_map(fn %{line: line_no, body: body} ->
-      if narrator?(body), do: [build_issue(line_no, body)], else: []
+    comments = CredenceRules.CommentScan.extract(source)
+    comment_lines = MapSet.new(comments, & &1.line)
+
+    Enum.flat_map(comments, fn %{line: line_no, body: body} ->
+      if narrator?(body) and not MapSet.member?(comment_lines, line_no - 1),
+        do: [build_issue(line_no, body)],
+        else: []
     end)
   end
 

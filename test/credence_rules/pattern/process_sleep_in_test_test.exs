@@ -84,4 +84,122 @@ defmodule CredenceRules.Pattern.ProcessSleepInTestTest do
       assert [] = analyze(source)
     end
   end
+
+  describe "check/2 — simulated slow work" do
+    test "ignores a sleep inside an anonymous function handed to the code under test" do
+      source = ~S"""
+      defmodule MyApp.CacheTest do
+        use ExUnit.Case
+
+        test "serves the stale value" do
+          fun = fn ->
+            Process.sleep(100)
+            :fresh
+          end
+
+          assert Cache.fetch(:key, fun) == :stale
+          assert Highlight.run(fn -> Process.sleep(100) end, timeout: 0) == :fallback
+          Task.start(fn -> Process.sleep(@timeout) end)
+        end
+      end
+      """
+
+      assert analyze(source) == []
+    end
+
+    test "flags a sleep inside a function that a wrapper runs in place" do
+      source = ~S"""
+      defmodule MyApp.WorkerTest do
+        use ExUnit.Case
+
+        test "logs" do
+          capture_log(fn ->
+            Worker.enqueue(:work)
+            Process.sleep(200)
+          end)
+
+          Enum.each(1..3, fn _ -> Process.sleep(10) end)
+          :timer.tc(fn -> Process.sleep(10) end)
+        end
+      end
+      """
+
+      assert [%{meta: %{line: 7}}, %{meta: %{line: 10}}, %{meta: %{line: 11}}] = analyze(source)
+    end
+
+    test "ignores `Process.sleep(:infinity)`" do
+      source = ~S"""
+      defmodule MyApp.WorkerTest do
+        use ExUnit.Case
+
+        test "parks" do
+          Process.sleep(:infinity)
+        end
+      end
+      """
+
+      assert analyze(source) == []
+    end
+
+    test "ignores a fake module defined in the test file" do
+      source = ~S"""
+      defmodule MyApp.ResolverTest do
+        use ExUnit.Case
+
+        defmodule SlowResolver do
+          def getaddrs(_host, _family) do
+            Process.sleep(100)
+            {:ok, []}
+          end
+        end
+
+        test "times out" do
+          Process.sleep(20)
+        end
+      end
+      """
+
+      assert [%{meta: %{line: 12}}] = analyze(source)
+    end
+  end
+
+  describe "check/2 — polling helpers" do
+    test "ignores the back-off of a function that calls itself" do
+      source = ~S"""
+      defmodule MyApp.WorkerTest do
+        use ExUnit.Case
+
+        defp wait_until(fun, attempts) do
+          cond do
+            fun.() ->
+              :ok
+
+            attempts == 0 ->
+              flunk("condition never held")
+
+            true ->
+              Process.sleep(5)
+              wait_until(fun, attempts - 1)
+          end
+        end
+      end
+      """
+
+      assert analyze(source) == []
+    end
+
+    test "flags a sleep in a helper that does not call itself" do
+      source = ~S"""
+      defmodule MyApp.WorkerTest do
+        use ExUnit.Case
+
+        defp settle do
+          Process.sleep(50)
+        end
+      end
+      """
+
+      assert [%{meta: %{line: 5}}] = analyze(source)
+    end
+  end
 end

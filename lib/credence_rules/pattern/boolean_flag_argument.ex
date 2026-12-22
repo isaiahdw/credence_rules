@@ -46,12 +46,19 @@ defmodule CredenceRules.Pattern.BooleanFlagArgument do
   - Non-boolean defaults (`opts \\\\ []`, `timeout \\\\ 5_000`,
     `value \\\\ nil`) — those are ordinary optional arguments.
   - Boolean parameters with no default — undecidable from the head.
+  - A function that returns the parameter itself, as its last
+    expression or as the result of a `case` / `if` / `cond` branch
+    (`nil -> default`): the boolean is a fallback value.
+  - A setter named after the parameter (`set_dirty(data, dirty \\\\ true)`,
+    `put_enabled/2`): the boolean is the value being stored.
+  - Test files (a `test` directory or `*_test.exs`), where the boolean
+    is fixture data.
 
   ## Why advisory
 
-  Occasionally a boolean default is a genuine data value (a struct
-  field's default carried through a constructor) rather than a
-  behaviour switch. Reviewer call.
+  A boolean default that is stored in a struct or map can be a data
+  value or a mode read later; the head and body do not tell the two
+  apart. Reviewer call.
   """
 
   use CredenceRules.Rule
@@ -80,19 +87,28 @@ defmodule CredenceRules.Pattern.BooleanFlagArgument do
 
   @carve_outs [
     "A boolean default that's stored/forwarded as data (a struct field default carried through a constructor) rather than switching behaviour — reviewer call.",
+    "A function that returns the parameter (`nil -> default`), a `set_<param>` / `put_<param>` setter, and test files aren't flagged.",
     "Boolean parameters with no default aren't flagged — they can't be distinguished from a function that legitimately takes a boolean value."
   ]
+
+  @do_not "Do not drop the default, default to `nil`, or move the flag into an `opts` keyword: the function still does two things behind a switch."
+
+  alias CredenceRules.TestPath
 
   @def_kinds [:def, :defp, :defmacro, :defmacrop]
 
   @impl true
-  def check(ast, _opts) do
+  def check(ast, opts), do: TestPath.unless_test(opts, fn -> scan(ast) end)
+
+  defp scan(ast) do
     {_ast, issues} =
       Macro.prewalk(ast, [], fn
-        {kind, meta, [head | _]} = node, acc when kind in @def_kinds ->
-          case flag_param(head) do
-            nil -> {node, acc}
-            {name, flag} -> {node, [build_issue(meta, name, flag) | acc]}
+        {kind, meta, [head | rest]} = node, acc when kind in @def_kinds ->
+          with {name, flag} <- flag_param(head),
+               false <- setter?(name, flag) or returned?(rest, flag) do
+            {node, [build_issue(meta, name, flag) | acc]}
+          else
+            _ -> {node, acc}
           end
 
         node, acc ->
@@ -117,6 +133,39 @@ defmodule CredenceRules.Pattern.BooleanFlagArgument do
   end
 
   defp flag_param(_), do: nil
+
+  # `set_dirty(data, dirty \\ true)`: the function stores the value.
+  defp setter?(fun, param) do
+    field = param |> Atom.to_string() |> String.trim_trailing("?")
+    Atom.to_string(fun) in ["set_" <> field, "put_" <> field]
+  end
+
+  # True if a result expression of the body is the parameter itself.
+  defp returned?([blocks], param) when is_list(blocks),
+    do: blocks |> Keyword.get(:do) |> results() |> Enum.any?(&match?({^param, _, ctx} when is_atom(ctx), &1))
+
+  defp returned?(_rest, _param), do: false
+
+  # The expressions a body can evaluate to: its last expression, taken
+  # through `case` / `cond` clauses and `if` / `unless` branches.
+  defp results({:__block__, _, [_ | _] = statements}), do: statements |> List.last() |> results()
+
+  defp results({kind, _, [_subject, [{:do, clauses} | _]]}) when kind == :case and is_list(clauses),
+    do: clause_results(clauses)
+
+  defp results({:cond, _, [[{:do, clauses} | _]]}) when is_list(clauses), do: clause_results(clauses)
+
+  defp results({kind, _, [_condition, branches]}) when kind in [:if, :unless] and is_list(branches),
+    do: branches |> Keyword.values() |> Enum.flat_map(&results/1)
+
+  defp results(expression), do: [expression]
+
+  defp clause_results(clauses) do
+    Enum.flat_map(clauses, fn
+      {:->, _, [_patterns, body]} -> results(body)
+      _other -> []
+    end)
+  end
 
   # `true` / `false` — bare, or wrapped in Sourceror's `__block__`
   # trivia node.

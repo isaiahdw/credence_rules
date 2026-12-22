@@ -27,6 +27,61 @@ defmodule CredenceRules.CrossFile.GraphSource do
   """
 
   alias CredenceRules.CrossFile.{BeamGraph, ModuleGraph}
+  alias CredenceRules.PathExclusion
+
+  @type source :: :ast | :beam | :union
+  @type module_reference :: {module_name :: String.t(), line :: pos_integer() | nil}
+
+  @doc """
+  The inputs a coupling rule starts from: the files left after
+  `:exclude_paths`, their dependency graph, and the `:exclude_modules`
+  option as a set of module-name strings.
+  """
+  @spec scope([{Path.t(), Macro.t()}], keyword()) ::
+          {[{Path.t(), Macro.t()}], ModuleGraph.t(), MapSet.t(String.t())}
+  def scope(files, opts) do
+    files = PathExclusion.filter_files(files, opts)
+    {files, resolve(files, opts), opts |> Keyword.get(:exclude_modules, []) |> module_names()}
+  end
+
+  @doc """
+  The graph source `opts` select: the `:graph_source` option, else the
+  `:credence_rules` application env of the same name, else `:ast`.
+  """
+  @spec source(keyword()) :: source()
+  def source(opts) do
+    case Keyword.get(opts, :graph_source) do
+      nil -> Application.get_env(:credence_rules, :graph_source, :ast)
+      other -> other
+    end
+  end
+
+  @doc """
+  The modules `source_module` references, under `source`.
+
+  `ast_references` returns the references found in the module's AST;
+  it is called only when the source needs them. `:beam` reads the
+  compiled module's imports, which carry no line. `:union` keeps the
+  AST references and adds the modules only the BEAM knows. Both fall
+  back to the AST references when the module is not compiled.
+  """
+  @spec references(String.t(), source(), (-> [module_reference()])) :: [module_reference()]
+  def references(_source_module, :ast, ast_references), do: ast_references.()
+
+  def references(source_module, source, ast_references) when source in [:beam, :union] do
+    case {BeamGraph.imports_for(source_module), source} do
+      {{:ok, modules}, :beam} ->
+        Enum.map(modules, &{&1, nil})
+
+      {{:ok, modules}, :union} ->
+        ast_refs = ast_references.()
+        known = MapSet.new(ast_refs, fn {module, _line} -> module end)
+        ast_refs ++ for(module <- modules, module not in known, do: {module, nil})
+
+      {{:error, _reason}, _source} ->
+        ast_references.()
+    end
+  end
 
   @doc """
   Build a `%ModuleGraph{}` using the configured source. Falls back
@@ -35,9 +90,7 @@ defmodule CredenceRules.CrossFile.GraphSource do
   """
   @spec resolve([{Path.t(), Macro.t()}], keyword()) :: ModuleGraph.t()
   def resolve(files, opts \\ []) do
-    source = source_from(opts)
-
-    case source do
+    case source(opts) do
       :ast ->
         ModuleGraph.build(files)
 
@@ -52,11 +105,12 @@ defmodule CredenceRules.CrossFile.GraphSource do
     end
   end
 
-  defp source_from(opts) do
-    case Keyword.get(opts, :graph_source) do
-      nil -> Application.get_env(:credence_rules, :graph_source, :ast)
-      other -> other
-    end
+  # Module atoms (`Foo.Bar`) and strings both name a module.
+  defp module_names(modules) do
+    MapSet.new(modules, fn
+      module when is_atom(module) -> module |> Atom.to_string() |> String.replace_prefix("Elixir.", "")
+      module when is_binary(module) -> module
+    end)
   end
 
   # Build both graphs and merge them. Modules union; forward edges

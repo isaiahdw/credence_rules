@@ -41,6 +41,7 @@ defmodule CredenceRules.FindingTest do
       assert Finding.severity_for(:large_defstruct) == :low
       # repeated_subtree_in_module is :dry (:medium) but heuristic.
       assert Finding.severity_for(:repeated_subtree_in_module) == :low
+      assert Finding.severity_for(:cross_file_near_duplicate) == :low
       # vague_test_name is :test_quality (:medium) but heuristic.
       assert Finding.severity_for(:vague_test_name) == :low
       # fat_controller is :architecture (:medium) but heuristic AND
@@ -62,6 +63,8 @@ defmodule CredenceRules.FindingTest do
     test "heuristic rules return :medium" do
       assert Finding.confidence_for(:iosp_mixed_function) == :medium
       assert Finding.confidence_for(:repeated_subtree_in_module) == :medium
+      assert Finding.confidence_for(:cross_file_near_duplicate) == :medium
+      assert Finding.confidence_for(:doc_false_on_public_function) == :medium
       assert Finding.confidence_for(:large_defstruct) == :medium
     end
 
@@ -258,6 +261,14 @@ defmodule CredenceRules.FindingTest do
 
       b = %{a | meta: Map.put(a.meta, :cluster_id, "HASH_BBBB")}
       assert Finding.fingerprint(a) != Finding.fingerprint(b)
+    end
+
+    test "key/1 is the attached fingerprint, or the computed one without it" do
+      finding = %{rule: :large_defstruct, path: "lib/foo.ex", message: "m"}
+
+      assert Finding.key(Map.put(finding, :fingerprint, "ABCDEF0123456789")) == "ABCDEF0123456789"
+      assert Finding.key(finding) == Finding.fingerprint(finding)
+      assert Finding.key(Map.put(finding, :fingerprint, nil)) == Finding.fingerprint(finding)
     end
 
     test "handles nil message" do

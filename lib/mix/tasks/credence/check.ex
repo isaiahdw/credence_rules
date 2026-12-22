@@ -39,11 +39,16 @@ defmodule Mix.Tasks.Credence.Check do
       mix credence.check --paths lib/foo,test/foo   # comma-separated
       mix credence.check --format github            # GitHub Actions annotations
       mix credence.check --format ai                # compact JSON envelope for LLMs
+      mix credence.check --format sarif             # SARIF 2.1.0 for code scanning
       mix credence.check --jobs 4                   # cap parallelism (default: schedulers)
       mix credence.check --baseline                 # gate on NEW findings vs baseline
       mix credence.check --baseline PATH            # baseline at custom path
       mix credence.check --update-baseline          # write current findings to baseline
       mix credence.check --summary-json PATH        # dump score + counts JSON alongside --format
+      mix credence.check --changed                  # findings on lines changed vs the default base
+      mix credence.check --changed --base REF       # findings on lines changed vs REF
+      mix credence.check --changed --strict --strict-suppressions
+                                                    # also gate on added suppressions
 
   ## Baseline gating
 
@@ -56,6 +61,44 @@ defmodule Mix.Tasks.Credence.Check do
 
   See `CredenceRules.Baseline` for the file format.
 
+  ## Changed-code mode
+
+  `--changed` reports only findings on code that differs from a git
+  base. The comparison runs from the merge base of the base ref and
+  `HEAD` to the working tree, so it covers the branch's commits plus
+  staged, unstaged and untracked work.
+
+  `--base REF` names the base (branch, tag or commit). Without it the
+  base is the remote default branch: `origin/HEAD`, then `origin/main`,
+  then `origin/master`; the task raises when none of them exists.
+
+  - Per-file findings are kept when their line is added or modified.
+    A per-file finding without a line is kept when its file has any
+    change.
+  - Cross-file findings (module graph, duplicates, cycles) are computed
+    over the full scan and kept when the file they attach to has any
+    change. A duplicate or a cycle is also kept when any file it
+    involves has a change, and a `hub_module` or `module_instability`
+    finding when the files at the merge base do not produce it.
+  - New and untracked files are changed in full. Deleted files are
+    ignored. A renamed file contributes only the lines edited after
+    the rename.
+  - Each `# credence:` / `# credence-file:` directive added relative to
+    the base is reported as `credence_suppression_added` (severity
+    low, so outside the default `--strict` gate).
+    `--strict-suppressions` raises those findings to severity high.
+
+  The quality score, the counts and the `--strict` gate cover the
+  reported findings only; every format labels the output as changed
+  scope. `--paths` limits the scan as usual and must stay under the
+  current directory, and `--baseline` then splits the reported findings
+  into new and baselined.
+
+  `--base` and `--strict-suppressions` require `--changed`, and
+  `--changed` cannot be combined with `--update-baseline`.
+
+  See `CredenceRules.Changed` for the full rules.
+
   ## Output formats
 
   `--format` controls how findings are serialised:
@@ -64,6 +107,7 @@ defmodule Mix.Tasks.Credence.Check do
     score summary at the end. For terminal use.
   - `github` — `::error file=…,line=…::message` workflow commands so
     findings annotate the PR diff. Pair with `--strict` to gate CI.
+  - `sarif` — SARIF 2.1.0, for GitHub code scanning.
   - `ai` (alias: `json`) — single-line JSON envelope grouped by file.
     Compact and stable; designed for piping into a coding agent.
 
@@ -112,7 +156,8 @@ defmodule Mix.Tasks.Credence.Check do
 
   use Mix.Task
 
-  alias CredenceRules.{Baseline, Score}
+  alias CredenceRules.{Baseline, Changed, Score, SuppressionHygiene}
+  alias CredenceRules.Changed.SuppressionRatchet
   alias Mix.Tasks.Credence.Check.{Analyser, Formatter}
 
   # Per-file analysis timeout. AST work is millisecond-scale; anything
@@ -135,7 +180,10 @@ defmodule Mix.Tasks.Credence.Check do
           graph_source: :string,
           strict_min_severity: :string,
           strict_min_confidence: :string,
-          summary_json: :string
+          summary_json: :string,
+          changed: :boolean,
+          base: :string,
+          strict_suppressions: :boolean
         ],
         allow_nonexistent_atoms: false
       )
@@ -167,6 +215,13 @@ defmodule Mix.Tasks.Credence.Check do
 
     files = roots |> Enum.flat_map(&collect_files/1) |> Enum.sort()
 
+    # `nil` outside changed-code mode. In it, the per-file phase runs
+    # over the changed files only; the cross-file phase still sees
+    # every file.
+    changed = resolve_changed(opts, update_baseline?)
+    reject_paths_outside_cwd(changed, files)
+    per_file_targets = per_file_targets(changed, files)
+
     # CLI flag → explicit opts threaded through both phases.
     # `cross_file_opts` is a keyword list (e.g. `[graph_source:
     # :beam]`); reuse it as `cli_opts` for the per-file phase so
@@ -180,15 +235,18 @@ defmodule Mix.Tasks.Credence.Check do
       "[credence.check] Analysing #{length(files)} file(s) under #{Enum.join(roots, ", ")}" <>
         if(strict?, do: " (strict)", else: " (report-only)") <>
         if(baseline_path && not update_baseline?, do: " — baseline #{baseline_path}", else: "") <>
+        changed_progress_suffix(changed, per_file_targets) <>
         " — #{jobs} parallel job(s)"
     )
 
-    results = analyse_files(files, jobs, cross_file_opts)
+    results = analyse_files(per_file_targets, jobs, cross_file_opts)
 
     per_file_issues =
-      Enum.flat_map(results, fn {path, file_issues, _line_count} ->
+      results
+      |> Enum.flat_map(fn {path, file_issues, _line_count} ->
         Enum.map(file_issues, &Map.put(&1, :path, path))
       end)
+      |> scope_to_changed(changed, &Changed.keep_per_file/2)
 
     # `%{path => line_count}` map drives the lines-clean
     # denominator. Files that crashed analysis still have a
@@ -198,16 +256,27 @@ defmodule Mix.Tasks.Credence.Check do
     line_counts =
       Map.new(results, fn {path, _issues, line_count} -> {path, line_count} end)
 
+    parsed = parse_files_for_cross_file(files)
+
+    unsuppressed_cross_file = run_cross_file_phase(parsed, cross_file_opts)
+
     cross_file_issues =
-      files
-      |> run_cross_file_phase(cross_file_opts)
+      unsuppressed_cross_file
       |> suppress_cross_file()
+      |> scope_cross_file(changed, {parsed, roots}, cross_file_opts)
+
+    cross_file_directive_issues =
+      files
+      |> cross_file_directive_issues(unsuppressed_cross_file)
+      |> scope_to_changed(changed, &Changed.keep_per_file/2)
 
     # Fingerprint can only be computed once the path is attached.
     # Per-file issues get their path in the flat_map above; cross-file
     # issues already include `:path` from their build_issue/* helpers.
     issues =
-      (per_file_issues ++ cross_file_issues)
+      (per_file_issues ++
+         cross_file_issues ++
+         cross_file_directive_issues ++ added_suppressions(changed, per_file_targets, opts))
       |> Enum.map(&attach_fingerprint/1)
 
     score = Score.compute(issues, line_counts)
@@ -227,6 +296,7 @@ defmodule Mix.Tasks.Credence.Check do
         baseline_status: baseline_status,
         score: score,
         files: files,
+        changed: changed_summary(changed, per_file_targets),
         strict?: strict?,
         strict_min_severity: strict_min_severity,
         strict_min_confidence: strict_min_confidence
@@ -268,6 +338,144 @@ defmodule Mix.Tasks.Credence.Check do
       :ok
     end
   end
+
+  # `--changed` resolves the git base and loads the changed set; the
+  # flags that depend on it are rejected without it.
+  defp resolve_changed(opts, update_baseline?) do
+    changed? = Keyword.get(opts, :changed, false)
+
+    cond do
+      not changed? and Keyword.has_key?(opts, :base) ->
+        Mix.raise("--base requires --changed")
+
+      not changed? and Keyword.get(opts, :strict_suppressions, false) ->
+        Mix.raise("--strict-suppressions requires --changed")
+
+      not changed? ->
+        nil
+
+      update_baseline? ->
+        Mix.raise(
+          "--changed cannot be combined with --update-baseline — " <>
+            "a baseline is a snapshot of every finding in the project"
+        )
+
+      true ->
+        load_changed(Keyword.get(opts, :base))
+    end
+  end
+
+  defp load_changed(base) do
+    case Changed.load(base) do
+      {:ok, changed} -> changed
+      {:error, message} -> Mix.raise(message)
+    end
+  end
+
+  # The changed set is keyed by paths relative to the working
+  # directory, so a file outside it can never match.
+  defp reject_paths_outside_cwd(nil, _files), do: :ok
+
+  defp reject_paths_outside_cwd(_changed, files) do
+    outside = Enum.find(files, &(&1 |> Path.expand() |> Path.relative_to_cwd() |> Path.type() == :absolute))
+
+    if outside do
+      Mix.raise(
+        "--changed covers files under the current directory only, and --paths includes " <>
+          "#{outside}. Run the task from a directory that contains every path."
+      )
+    end
+
+    :ok
+  end
+
+  defp per_file_targets(nil, files), do: files
+  defp per_file_targets(changed, files), do: Changed.changed_paths(changed, files)
+
+  # A graph-metric finding sits on the module it measures, and a change
+  # elsewhere can push that module over the threshold. One on an
+  # unchanged file is reported when the same rules, run over the files
+  # as they were at the merge base, do not report it.
+  @graph_metric_rules [:hub_module, :module_instability]
+
+  defp scope_cross_file(issues, nil, _scan, _cli_opts), do: issues
+
+  defp scope_cross_file(issues, changed, scan, cli_opts) do
+    kept = Changed.keep_cross_file(changed, issues)
+    candidates = Enum.filter(issues -- kept, &(&1.rule in @graph_metric_rules))
+    kept ++ new_since_base(candidates, changed, scan, cli_opts)
+  end
+
+  defp new_since_base([], _changed, _scan, _cli_opts), do: []
+
+  defp new_since_base(candidates, changed, scan, cli_opts) do
+    rule_atoms = MapSet.new(candidates, & &1.rule)
+
+    rules =
+      Enum.filter(CredenceRules.cross_file_rules(), &(CredenceRules.rule_atom(&1) in rule_atoms))
+
+    at_base =
+      rules
+      |> run_cross_file_rules(base_files(scan, changed), cli_opts)
+      |> MapSet.new(&{&1.rule, &1.path})
+
+    Enum.reject(candidates, &MapSet.member?(at_base, {&1.rule, &1.path}))
+  end
+
+  # The scanned files as they were at the merge base: each changed one
+  # replaced by its content there, a file that did not exist there left
+  # out, and the files deleted since under the scanned roots added.
+  defp base_files({parsed, roots}, changed) do
+    kept =
+      Enum.flat_map(parsed, fn {path, ast} ->
+        if Changed.file_changed?(changed, path), do: base_file(changed, path), else: [{path, ast}]
+      end)
+
+    deleted =
+      changed.deleted
+      |> Enum.filter(&(Path.extname(&1) in [".ex", ".exs"] and under_root?(&1, roots)))
+      |> Enum.flat_map(&base_file(changed, &1))
+
+    kept ++ deleted
+  end
+
+  defp under_root?(path, roots) do
+    Enum.any?(roots, fn root ->
+      root = root |> Path.relative_to_cwd() |> String.trim_trailing("/")
+      root == "." or path == root or String.starts_with?(path, root <> "/")
+    end)
+  end
+
+  defp base_file(changed, path) do
+    with {:ok, source} <- Changed.base_source(changed, path),
+         {:ok, ast} <- Sourceror.parse_string(source) do
+      [{path, ast}]
+    else
+      _ -> []
+    end
+  end
+
+  defp scope_to_changed(issues, nil, _keep), do: issues
+  defp scope_to_changed(issues, changed, keep), do: keep.(changed, issues)
+
+  # Suppression ratchet: one finding per directive added relative to
+  # the base. `--strict-suppressions` raises them into the strict gate.
+  defp added_suppressions(nil, _targets, _opts), do: []
+
+  defp added_suppressions(changed, targets, opts) do
+    severity = if Keyword.get(opts, :strict_suppressions, false), do: :high, else: :low
+    SuppressionRatchet.findings(changed, targets, severity: severity)
+  end
+
+  defp changed_summary(nil, _targets), do: nil
+
+  defp changed_summary(%Changed{base: base, merge_base: merge_base}, targets),
+    do: %{base: base, merge_base: merge_base, files: length(targets)}
+
+  defp changed_progress_suffix(nil, _targets), do: ""
+
+  defp changed_progress_suffix(%Changed{base: base}, targets),
+    do: " — changed vs #{base}: #{length(targets)} file(s)"
 
   # `--baseline` with no value uses the default path; `--baseline PATH`
   # uses the explicit path. Returns `nil` when the flag was not given.
@@ -355,14 +563,16 @@ defmodule Mix.Tasks.Credence.Check do
           new_issues: new_issues,
           baselined_issues: baselined_issues,
           baseline_status: baseline_status,
-          score: %{overall: overall, by_category: by_category, totals: totals}
+          score: %{overall: overall, by_category: by_category, totals: totals} = score
         } = report
 
         payload = %{
           score: overall,
           scores_by_category: by_category,
           totals: totals,
+          per_kloc: score.per_kloc,
           baseline: baseline_summary(baseline_status, new_issues, baselined_issues),
+          changed: Map.get(report, :changed),
           findings: length(issues)
         }
 
@@ -461,7 +671,7 @@ defmodule Mix.Tasks.Credence.Check do
   defp analyse_files(files, jobs, cli_opts) do
     files
     |> Task.async_stream(
-      fn path -> Analyser.analyse(path, cli_opts) end,
+      fn path -> analyse_file(path, cli_opts) end,
       max_concurrency: jobs,
       ordered: false,
       timeout: @analyse_timeout_ms,
@@ -469,36 +679,46 @@ defmodule Mix.Tasks.Credence.Check do
       zip_input_on_exit: true
     )
     |> Enum.map(fn
+      {:ok, {:crashed, path, reason}} ->
+        crashed_file(path, reason)
+
       {:ok, {path, file_issues, line_count}} ->
         progress("[credence.check] #{Path.relative_to_cwd(path)}: #{length(file_issues)} issue(s)")
 
         {path, file_issues, line_count}
 
       {:exit, {path, reason}} ->
-        progress("[credence.check] #{Path.relative_to_cwd(path)}: analyser exited — #{inspect(reason)}")
-
-        # Synthetic finding with severity:high + confidence:high so
-        # `--strict` actually fails on it. Without these fields the
-        # strict-mode predicate would silently pass crashed files.
-        # Line count: try to read the file separately so the crash
-        # path still contributes to the lines-clean denominator. If
-        # the read also fails (truly inaccessible), default to 0 —
-        # the cross-file-span attribution still marks lines as
-        # dirty, so the synthetic finding registers regardless.
-        line_count = safe_line_count(path)
-
-        {path,
-         [
-           %{
-             rule: :analyse_crashed,
-             line: nil,
-             message: "analyser exited: #{inspect(reason)}",
-             severity: :high,
-             confidence: :high,
-             fingerprint: nil
-           }
-         ], line_count}
+        crashed_file(path, inspect(reason))
     end)
+  end
+
+  # The stream's tasks are linked to the caller, so a raise in one
+  # would take the whole run down; it becomes a result instead.
+  defp analyse_file(path, cli_opts) do
+    Analyser.analyse(path, cli_opts)
+  rescue
+    exception -> {:crashed, path, Exception.message(exception)}
+  catch
+    kind, value -> {:crashed, path, "#{kind}: #{inspect(value)}"}
+  end
+
+  # A synthetic high-severity, high-confidence finding, so `--strict`
+  # fails on a file that could not be analysed. The file's lines still
+  # count toward the lines-clean denominator when it can be read.
+  defp crashed_file(path, reason) do
+    progress("[credence.check] #{Path.relative_to_cwd(path)}: analyser exited — #{reason}")
+
+    {path,
+     [
+       %{
+         rule: :analyse_crashed,
+         line: nil,
+         message: "analyser exited: #{reason}",
+         severity: :high,
+         confidence: :high,
+         fingerprint: nil
+       }
+     ], safe_line_count(path)}
   end
 
   defp safe_line_count(path) do
@@ -555,68 +775,71 @@ defmodule Mix.Tasks.Credence.Check do
   # Sourceror (same parser the per-file phase uses), then hands the
   # `[{path, ast}]` list to each cross-file rule. Each rule decides
   # which file path each finding attaches to.
-  defp run_cross_file_phase(files, cli_opts) do
+  defp run_cross_file_phase(parsed, cli_opts) do
     case CredenceRules.cross_file_rules() do
       [] ->
         []
 
       rules ->
-        parsed = parse_files_for_cross_file(files)
-
         progress(
           "[credence.check] Cross-file phase — #{length(rules)} rule(s) over " <>
             "#{length(parsed)} file(s)" <>
             graph_source_progress_suffix(cli_opts)
         )
 
-        Enum.flat_map(rules, fn rule ->
-          # Match the per-file analyser's last-wins precedence:
-          # per-rule `:rule_opts` first, CLI flag last. Earlier code
-          # had the args swapped so a `:rule_opts` entry could
-          # silently override `mix credence.check --graph-source beam`.
-          merged_opts =
-            CredenceRules.rule_opts(rule)
-            |> Keyword.merge(cli_opts)
-
-          try do
-            rule.check(parsed, merged_opts) |> Enum.map(&cross_file_issue_to_map/1)
-          rescue
-            # Catch the specific exception classes a buggy rule could raise
-            # — KeyError on a missing meta field, FunctionClauseError on a
-            # malformed AST, etc. Anything else (system errors, signals)
-            # propagates.
-            e in [
-              RuntimeError,
-              FunctionClauseError,
-              ArgumentError,
-              MatchError,
-              KeyError,
-              BadMapError
-            ] ->
-              progress(
-                "[credence.check] cross-file rule #{inspect(rule)} crashed — " <>
-                  inspect(e)
-              )
-
-              # Synthetic finding so `--strict` actually fails on a
-              # crashed rule rather than silently dropping its
-              # output. Attached to the rule module's own source
-              # file so the github annotation points at the buggy
-              # rule for triage.
-              [cross_file_crash_issue(rule, e)]
-          end
-        end)
+        run_cross_file_rules(rules, parsed, cli_opts)
     end
   end
 
-  # File-scope suppression for cross-file (line-less) findings. A
-  # `# credence:<rule>` directive anywhere in the finding's source file
-  # drops it — the module-level analogue of the per-file line directive.
-  # Reasonless directives are already reported by the per-file phase.
+  defp run_cross_file_rules(rules, parsed, cli_opts) do
+    Enum.flat_map(rules, fn rule ->
+      # Match the per-file analyser's last-wins precedence:
+      # per-rule `:rule_opts` first, CLI flag last. Earlier code
+      # had the args swapped so a `:rule_opts` entry could
+      # silently override `mix credence.check --graph-source beam`.
+      merged_opts =
+        CredenceRules.rule_opts(rule)
+        |> Keyword.merge(cli_opts)
+
+      try do
+        rule.check(parsed, merged_opts) |> Enum.map(&cross_file_issue_to_map/1)
+      rescue
+        # Catch the specific exception classes a buggy rule could raise
+        # — KeyError on a missing meta field, FunctionClauseError on a
+        # malformed AST, etc. Anything else (system errors, signals)
+        # propagates.
+        e in [
+          RuntimeError,
+          FunctionClauseError,
+          ArgumentError,
+          MatchError,
+          KeyError,
+          BadMapError
+        ] ->
+          progress(
+            "[credence.check] cross-file rule #{inspect(rule)} crashed — " <>
+              inspect(e)
+          )
+
+          # Synthetic finding so `--strict` actually fails on a
+          # crashed rule rather than silently dropping its
+          # output. Attached to the rule module's own source
+          # file so the github annotation points at the buggy
+          # rule for triage.
+          [cross_file_crash_issue(rule, e)]
+      end
+    end)
+  end
+
+  # Suppression for cross-file findings: a `# credence-file:<rule>`
+  # directive anywhere in the finding's source file drops it, and so
+  # does a `# credence:<rule>` directive on the finding's line or the
+  # line above. Reasonless directives are already reported by the
+  # per-file phase.
   defp suppress_cross_file(cross_file_issues) do
     sources =
       cross_file_issues
-      |> Enum.map(& &1[:path])
+      |> Enum.map(&Map.get(&1, :path))
       |> Enum.reject(&is_nil/1)
       |> Enum.uniq()
       |> Enum.flat_map(fn path ->
@@ -628,6 +851,15 @@ defmodule Mix.Tasks.Credence.Check do
       |> Map.new()
 
     CredenceRules.Suppression.filter_cross_file(cross_file_issues, sources)
+  end
+
+  # Directives that name a cross-file rule and suppress nothing. The
+  # per-file phase cannot judge them: it never sees cross-file findings.
+  defp cross_file_directive_issues(files, unsuppressed_cross_file) do
+    sources =
+      for path <- files, {:ok, source} <- [File.read(path)], into: %{}, do: {path, source}
+
+    SuppressionHygiene.cross_file(sources, unsuppressed_cross_file, SuppressionHygiene.catalog())
   end
 
   defp cross_file_crash_issue(rule_module, exception) do
@@ -675,8 +907,8 @@ defmodule Mix.Tasks.Credence.Check do
       line: Map.get(meta, :line),
       message: normalized,
       path: Map.get(meta, :path),
-      severity: cross_file_severity_for(rule),
-      confidence: cross_file_confidence_for(rule),
+      severity: CredenceRules.Finding.severity(rule),
+      confidence: CredenceRules.Finding.confidence(rule),
       # Preserve :meta — cross-file findings carry distinguishing
       # data (cycle members, source/target modules, cluster id)
       # that the fingerprint can fold in for stable identity.
@@ -685,42 +917,6 @@ defmodule Mix.Tasks.Credence.Check do
     }
   end
 
-  defp cross_file_severity_for(rule_atom) do
-    case Enum.find(CredenceRules.cross_file_rules(), fn mod ->
-           CredenceRules.rule_atom(mod) == rule_atom
-         end) do
-      nil ->
-        CredenceRules.Finding.severity_for(rule_atom)
-
-      module ->
-        case (function_exported?(module, :severity, 0) && module.severity()) || nil do
-          nil -> CredenceRules.Finding.severity_for(rule_atom)
-          level -> level
-        end
-    end
-  end
-
-  defp cross_file_confidence_for(rule_atom) do
-    case Enum.find(CredenceRules.cross_file_rules(), fn mod ->
-           CredenceRules.rule_atom(mod) == rule_atom
-         end) do
-      nil ->
-        CredenceRules.Finding.confidence_for(rule_atom)
-
-      module ->
-        case (function_exported?(module, :confidence, 0) && module.confidence()) || nil do
-          nil -> CredenceRules.Finding.confidence_for(rule_atom)
-          level -> level
-        end
-    end
-  end
-
-  # Parse each file's AST for the cross-file phase. Sourceror is used
-  # for parity with the per-file phase (Credence.Pattern.analyze also
-  # uses Sourceror). Files we can't read or parse are dropped from the
-  # corpus the cross-file rules see — log a warning per drop so a
-  # reviewer notices that cross-file analysis ran on an incomplete
-  # corpus rather than getting silent zero findings.
   # Parse each file's AST for the cross-file phase. Sourceror is used
   # for parity with the per-file phase (Credence.Pattern.analyze also
   # uses Sourceror). Files we can't read or parse are dropped from the

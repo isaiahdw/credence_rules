@@ -76,8 +76,8 @@ defmodule CredenceRules.Pattern.TruthyAccessReusedInBody do
 
   ## Detection
 
-  Flags `if <access_expr>, do: <body>` (with or without `else`)
-  when ALL of:
+  Flags an `if <access_expr>` whose `do` branch reuses the access
+  expression, when ALL of:
 
   - `access_expr` is a **field-access shape**:
     - `x.y` and chained `x.y.z` (zero-arity dot calls)
@@ -91,9 +91,20 @@ defmodule CredenceRules.Pattern.TruthyAccessReusedInBody do
   - The accessed field name does NOT end in `?` — boolean fields
     (`user.admin?`, `feature.enabled?`, `opts[:debug?]`) are
     auto-skipped; pattern-matching them usually makes code worse.
+  - The `if` is not a one-line conditional expression: the keyword
+    form with both branches, `if x.f, do: g(x.f), else: default`. The
+    block form (`if x.f do … else … end`) and the keyword form without
+    `else` are checked.
 
   ## What's NOT flagged
 
+  - `if x.f, do: g(x.f), else: default` — a one-line conditional
+    expression. The `case` that replaces it needs three arms (`nil`,
+    `false`, the value) and is longer than the line it replaces.
+  - `if state.hubs[id], do: update_in(state.hubs[id], &f/1)` — the
+    second mention is the path argument of `put_in/2`, `update_in/2`,
+    `get_and_update_in/2` or `pop_in/1`. A path names a place; it does
+    not read the value, and a bound variable cannot stand in for it.
   - `if <bare_var>, do: ...` — too broad; rule scoped to field access.
   - `if condition, do: action` where `action` doesn't reuse the
     condition — pure boolean test, no smell.
@@ -156,8 +167,14 @@ defmodule CredenceRules.Pattern.TruthyAccessReusedInBody do
     "Bare variables (`if user, do: ...`) — too broad for a heuristic rule. Scoped to field-access shapes only.",
     "Arbitrary function calls in the condition (`if get_socket(s), do: use(get_socket(s))`) — same smell, different concern. Use a local binding (`socket = get_socket(s)`); separate rule territory.",
     "Value only interpolated into a string (`if plan.device_address, do: log(\"addr=\#{plan.device_address}\")`) — it's displayed, not operated on. No helper to extract; a case for a log line reads worse. Reuses solely inside \#{...} are auto-skipped.",
+    "One-line conditional expressions (`if x.f, do: g(x.f), else: default`) — a three-arm `case` is longer than the line. Auto-skipped.",
+    "Reuse as the path argument of `put_in/2`, `update_in/2`, `get_and_update_in/2`, `pop_in/1` — a path, not a read. Auto-skipped.",
     "One-off uses where extracting a helper is overkill — accept the finding if the `if` reads more clearly than a `case`."
   ]
+
+  @do_not "Do not swap to `x.y && use(x.y)` or test the field with `get_in/2`: the value is still read twice instead of bound once."
+
+  @path_macros [put_in: 2, update_in: 2, get_and_update_in: 2, pop_in: 1]
 
   @impl true
   def priority, do: 483
@@ -173,7 +190,7 @@ defmodule CredenceRules.Pattern.TruthyAccessReusedInBody do
               {node, acc}
 
             body ->
-              if flag?(cond, body),
+              if not conditional_expression?(meta, kw) and flag?(cond, body),
                 do: {node, [build_issue(meta, cond) | acc]},
                 else: {node, acc}
           end
@@ -183,6 +200,12 @@ defmodule CredenceRules.Pattern.TruthyAccessReusedInBody do
       end)
 
     Enum.reverse(issues)
+  end
+
+  # `if c, do: a, else: b`: the keyword form, which has no `do`/`end`
+  # tokens in its metadata, with both branches.
+  defp conditional_expression?(meta, kw) do
+    not Keyword.has_key?(meta, :do) and AstKeyword.has_key?(kw, :else)
   end
 
   defp flag?(cond, body) do
@@ -266,12 +289,14 @@ defmodule CredenceRules.Pattern.TruthyAccessReusedInBody do
         _node, true ->
           {[], true}
 
+        # A path macro: drop the path argument and keep scanning the rest.
+        {name, meta, [_path | rest] = args} = node, acc when is_atom(name) and is_list(meta) ->
+          if {name, length(args)} in @path_macros,
+            do: {{name, meta, rest}, acc},
+            else: scan_node(node, meta, normalized_expr, acc)
+
         {_form, meta, _args} = node, acc when is_list(meta) ->
-          cond do
-            Keyword.get(meta, :from_interpolation, false) -> {[], acc}
-            normalize(node) == normalized_expr -> {node, true}
-            true -> {node, acc}
-          end
+          scan_node(node, meta, normalized_expr, acc)
 
         node, acc ->
           if normalize(node) == normalized_expr,
@@ -280,6 +305,14 @@ defmodule CredenceRules.Pattern.TruthyAccessReusedInBody do
       end)
 
     found
+  end
+
+  defp scan_node(node, meta, normalized_expr, acc) do
+    cond do
+      Keyword.get(meta, :from_interpolation, false) -> {[], acc}
+      normalize(node) == normalized_expr -> {node, true}
+      true -> {node, acc}
+    end
   end
 
   # `Macro.update_meta/2` only touches the top-level node. Recursive

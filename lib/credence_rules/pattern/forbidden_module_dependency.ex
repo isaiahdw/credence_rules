@@ -141,15 +141,17 @@ defmodule CredenceRules.Pattern.ForbiddenModuleDependency do
 
   use CredenceRules.Rule
 
-  alias CredenceRules.CrossFile.BeamGraph
+  @do_not "Do not reach the module through `Module.concat/1`, a module name held in a variable or config, or a pass-through module outside the pattern: the layer still depends on it."
+
+  alias CredenceRules.CrossFile.GraphSource
 
   @impl true
   def priority, do: 460
 
   @impl true
   def check(ast, opts) do
-    edges = resolve_edges(opts)
-    source = source_from(opts)
+    edges = configured_edges(opts)
+    source = GraphSource.source(opts)
 
     case {edges, defining_module(ast)} do
       {[], _} ->
@@ -159,81 +161,52 @@ defmodule CredenceRules.Pattern.ForbiddenModuleDependency do
         []
 
       {edges, source_module} ->
-        applicable_edges =
-          Enum.filter(edges, fn {src_re, _, _except} ->
-            Regex.match?(src_re, source_module)
-          end)
-
-        case applicable_edges do
-          [] ->
-            []
-
-          edges ->
-            ast
-            |> collect_references(source_module, source)
-            |> Enum.flat_map(fn {ref_module, line} ->
-              edges
-              |> Enum.flat_map(fn {_src_re, tgt_re, except_re} ->
-                cond do
-                  ref_module == source_module -> []
-                  not Regex.match?(tgt_re, ref_module) -> []
-                  # Source-module-side allowlist: when an :except
-                  # regex is supplied, the rule doesn't fire on
-                  # source modules that match it (e.g. allow
-                  # `MyApp.Integrations.*` to keep calling Req).
-                  except_re && Regex.match?(except_re, source_module) -> []
-                  true -> [build_issue(line, source_module, ref_module)]
-                end
-              end)
-            end)
-            |> Enum.uniq_by(fn issue -> {issue.meta.line, issue.meta.target} end)
-            |> Enum.sort_by(& &1.meta.line)
+        if Enum.any?(edges, fn {src_re, _, _except} -> Regex.match?(src_re, source_module) end) do
+          ast
+          |> collect_references(source_module, source)
+          |> Enum.filter(fn {ref_module, _line} -> forbids?(edges, source_module, ref_module) end)
+          |> Enum.map(fn {ref_module, line} -> build_issue(line, source_module, ref_module) end)
+          |> Enum.uniq_by(fn issue -> {issue.meta.line, issue.meta.target} end)
+          |> Enum.sort_by(& &1.meta.line)
+        else
+          []
         end
     end
   end
 
-  # Default :ast (current behaviour); :beam uses BEAM imports for
-  # the source module — drops alias/import/use/typespec references
-  # that don't generate runtime calls. Falls back to AST if BEAM
-  # is unavailable (module not compiled, beam unreadable).
-  defp source_from(opts) do
-    case Keyword.get(opts, :graph_source) do
-      nil -> Application.get_env(:credence_rules, :graph_source, :ast)
-      other -> other
-    end
-  end
+  @typedoc "A compiled edge: source pattern, target pattern, `:except` source pattern."
+  @type edge :: {Regex.t(), Regex.t(), Regex.t() | nil}
 
-  defp collect_references(ast, _source_module, :ast), do: collect_module_references(ast)
-
-  defp collect_references(ast, source_module, source) when source in [:beam, :union] do
-    case BeamGraph.imports_for(source_module) do
-      {:ok, modules} ->
-        beam_refs = Enum.map(modules, &{&1, nil})
-
-        case source do
-          :beam ->
-            beam_refs
-
-          :union ->
-            ast_refs = collect_module_references(ast)
-            ast_keys = ast_refs |> Enum.map(fn {m, _} -> m end) |> MapSet.new()
-
-            # AST refs win for line numbers; BEAM contributes the extra modules.
-            ast_refs ++ Enum.reject(beam_refs, fn {m, _} -> MapSet.member?(ast_keys, m) end)
-        end
-
-      {:error, _reason} ->
-        collect_module_references(ast)
-    end
-  end
-
-  defp resolve_edges(opts) do
+  @doc """
+  The compiled `:forbidden_edges` policy: taken from `opts`, else from
+  the `:forbidden_edges` Application env. Malformed entries are dropped.
+  """
+  @spec configured_edges(keyword()) :: [edge()]
+  def configured_edges(opts) do
     opts
     |> Keyword.get(
       :forbidden_edges,
       Application.get_env(:credence_rules, :forbidden_edges, [])
     )
     |> Enum.flat_map(&compile_edge/1)
+  end
+
+  @doc """
+  True when `edges` forbid `source` depending on `target` (dotted module
+  names). A module never forbids itself, and a source matching an edge's
+  `:except` pattern is exempt from that edge.
+  """
+  @spec forbids?([edge()], String.t(), String.t()) :: boolean()
+  def forbids?(edges, source, target) do
+    source != target and
+      Enum.any?(edges, fn {src_re, tgt_re, except_re} ->
+        Regex.match?(src_re, source) and Regex.match?(tgt_re, target) and
+          not (is_struct(except_re, Regex) and Regex.match?(except_re, source))
+      end)
+  end
+
+  defp collect_references(ast, source_module, source) do
+    GraphSource.references(source_module, source, fn -> collect_module_references(ast) end)
   end
 
   # Two-tuple and three-tuple edge forms both accepted. The three-

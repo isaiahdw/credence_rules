@@ -70,10 +70,7 @@ defmodule CredenceRules.Pattern.TryRescueWithSafeAlternativeTest do
       end
       """
 
-      # Body's last expression is `n` (a variable, not a raising call) —
-      # we only flag when the LAST expression is the raising call. So
-      # this should NOT fire. Encoding the spec as a test.
-      assert [] = analyze(source)
+      assert [_] = analyze(source)
     end
   end
 
@@ -100,6 +97,72 @@ defmodule CredenceRules.Pattern.TryRescueWithSafeAlternativeTest do
         String.to_integer(value)
       after
         :ok
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+  end
+
+  describe "check/2 — bound and piped calls" do
+    test "flags a bound call followed by another statement" do
+      source = ~S"""
+      try do
+        _ = String.to_integer(string)
+        true
+      rescue
+        _ -> false
+      end
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.message =~ "String.to_integer/1"
+    end
+
+    test "flags a call at the end of a pipe" do
+      source = ~S"""
+      try do
+        params |> Map.get("page", 0) |> String.to_integer()
+      rescue
+        _e in ArgumentError -> 0
+      end
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.message =~ "String.to_integer/1"
+    end
+
+    test "counts the piped value toward the arity" do
+      source = ~S"""
+      try do
+        map |> Map.fetch!(:key)
+      rescue
+        _ -> nil
+      end
+      """
+
+      assert [issue] = analyze(source)
+      assert issue.message =~ "Map.fetch!/2"
+    end
+
+    test "does NOT flag a call nested in another call's arguments" do
+      source = ~S"""
+      try do
+        compute(String.to_integer(value))
+      rescue
+        _ -> nil
+      end
+      """
+
+      assert [] = analyze(source)
+    end
+
+    test "does NOT flag a pipe into an arity outside the table" do
+      source = ~S"""
+      try do
+        value |> String.to_integer(16)
+      rescue
+        _ -> nil
       end
       """
 

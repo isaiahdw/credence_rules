@@ -62,11 +62,13 @@ defmodule CredenceRules.Pattern.UnsupervisedSpawn do
     args)` is a definition, not a call. A definition head is
     structurally identical to a call in the AST, so the rule walks
     definition bodies only.
-  - Modules that `use ExUnit.Case` / `use ExUnit.CaseTemplate` — tests
-    legitimately use bare `spawn` for race-condition setup, isolated
-    process scenarios, etc. The supervision concern is about production
-    code where crashes need to fan out through a supervisor strategy;
-    tests own the lifetime of their helper processes.
+  - Test files (a file under a `test` directory, including
+    `test/support`, or named `*_test.exs`) and modules that
+    `use ExUnit.Case` / `use ExUnit.CaseTemplate` — tests legitimately
+    use bare `spawn` for race-condition setup, isolated process
+    scenarios, etc. The supervision concern is about production code
+    where crashes need to fan out through a supervisor strategy; tests
+    own the lifetime of their helper processes.
 
   ## Bad
 
@@ -87,16 +89,24 @@ defmodule CredenceRules.Pattern.UnsupervisedSpawn do
 
   use CredenceRules.Rule
 
+  @do_not "Do not swap to `Process.spawn/2`, `:erlang.spawn/1`, `Kernel.spawn/1` or an un-awaited `Task.async/1`: the process is still outside any supervisor."
+
+  alias CredenceRules.TestPath
+
   @def_kinds [:def, :defp, :defmacro, :defmacrop, :defdelegate]
 
   @impl true
   def priority, do: 440
 
   @impl true
-  def check(ast, _opts) do
-    ast
-    |> collect([], %{supervised?: false, monitored?: down_observed?(ast)})
-    |> Enum.reverse()
+  def check(ast, opts) do
+    if TestPath.test_file?(opts) do
+      []
+    else
+      ast
+      |> collect([], %{supervised?: false, monitored?: down_observed?(ast)})
+      |> Enum.reverse()
+    end
   end
 
   # Two pieces of context decide whether a spawn is actually unsupervised:

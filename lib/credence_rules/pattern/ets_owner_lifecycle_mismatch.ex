@@ -59,32 +59,15 @@ defmodule CredenceRules.Pattern.EtsOwnerLifecycleMismatch do
 
   use CredenceRules.Rule
 
-  alias CredenceRules.AstKeyword
+  @do_not "Do not move `:ets.new/2` into a helper that `init/1` calls, or return `{:stop, :normal}` in place of `:ignore`: the table still dies with the process."
+
+  alias CredenceRules.{AstKeyword, OtpModule}
 
   @impl true
   def priority, do: 490
 
   @impl true
-  def check(ast, _opts) do
-    {_ast, issues} =
-      Macro.prewalk(ast, [], fn
-        {kind, _meta, [head, [{:do, body}]]} = node, acc when kind in [:def, :defp] ->
-          if init_def?(head),
-            do: {node, ets_new_in_ignore_paths(body) ++ acc},
-            else: {node, acc}
-
-        node, acc ->
-          {node, acc}
-      end)
-
-    issues
-    |> Enum.uniq_by(& &1.meta.line)
-    |> Enum.sort_by(& &1.meta.line)
-  end
-
-  defp init_def?({:when, _, [inner, _]}), do: init_def?(inner)
-  defp init_def?({:init, _, [_]}), do: true
-  defp init_def?(_), do: false
+  def check(ast, _opts), do: OtpModule.scan_init_defs(ast, &ets_new_in_ignore_paths/1)
 
   # Per-branch path analysis. `:ets.new` is only flagged if it lives on
   # a control-flow path that ends in `:ignore`. A disjoint-branch

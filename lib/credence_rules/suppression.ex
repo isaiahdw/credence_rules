@@ -18,9 +18,8 @@ defmodule CredenceRules.Suppression do
 
   ## File scope — `# credence-file:<rule>`
 
-  Suppresses **every** matching finding in the whole file — both
-  line-bearing findings and line-less cross-file findings
-  (`hub_module`, `cross_file_duplicate_block`, …). Place it at the top
+  Suppresses **every** matching finding in the whole file, with or
+  without a line (`hub_module`, `cross_file_duplicate_block`, …). Place it at the top
   of the file, above the `defmodule`. Use it when the rule's premise
   doesn't hold for the file as a whole (e.g. a module that is, by
   contract, a uniform pattern matcher). This replaces config-level
@@ -44,9 +43,9 @@ defmodule CredenceRules.Suppression do
 
   Comments are read with `CredenceRules.CommentScan`, so a
   `# credence:` sequence inside a string or docstring is correctly
-  ignored — only real source comments count. A line-less cross-file
-  finding can only be suppressed by the file-scope token (it has no
-  line for the line-scope token to match).
+  ignored — only real source comments count. A finding without a line
+  can only be suppressed by the file-scope token (it has no line for
+  the line-scope token to match).
   """
 
   alias CredenceRules.CommentScan
@@ -92,22 +91,23 @@ defmodule CredenceRules.Suppression do
   end
 
   @doc """
-  Drop cross-file (line-less) findings suppressed at file scope.
+  Drop cross-file findings covered by a directive in their file.
 
-  `sources` is a `%{path => source}` map. A finding whose `:path` has a
-  **file-scope** (`# credence-file:`) directive naming its rule (or
-  `*`) is dropped. Reasonless directives are reported by the per-file
-  phase (which scans every file), so they aren't re-reported here — but
-  they still suppress, honouring intent.
+  `sources` is a `%{path => source}` map. A finding is dropped when the
+  source of its `:path` has a **file-scope** (`# credence-file:`)
+  directive naming its rule (or `*`), or a line-scope directive naming
+  it on the finding's line or the line above. Reasonless directives are
+  reported by the per-file phase (which scans every file), so they
+  aren't re-reported here — but they still suppress, honouring intent.
   """
   @spec filter_cross_file([map()], %{optional(String.t()) => String.t()}) :: [map()]
   def filter_cross_file(findings, sources) when is_list(findings) and is_map(sources) do
     Enum.reject(findings, &cross_file_suppressed?(&1, sources))
   end
 
-  defp cross_file_suppressed?(%{rule: rule, path: path}, sources) when is_binary(path) do
+  defp cross_file_suppressed?(%{path: path} = finding, sources) when is_binary(path) do
     case Map.fetch(sources, path) do
-      {:ok, source} -> Enum.any?(directives(source), &file_covers?(&1, rule))
+      {:ok, source} -> Enum.any?(directives(source), &suppresses?(&1, finding))
       :error -> false
     end
   end
@@ -150,9 +150,6 @@ defmodule CredenceRules.Suppression do
     do: line_covered?(dline, fline) and rule_covered?(rules, rule)
 
   defp suppresses?(_directive, _finding), do: false
-
-  defp file_covers?(%{scope: :file, rules: rules}, rule), do: rule_covered?(rules, rule)
-  defp file_covers?(_directive, _rule), do: false
 
   # A line directive covers the line it's on (trailing comment) and the
   # line directly below it (comment on the line above the finding).

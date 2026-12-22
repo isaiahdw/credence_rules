@@ -38,55 +38,27 @@ defmodule CredenceRules.Pattern.ListAppendInReduce do
 
   use CredenceRules.Rule
 
-  @reduce_funs MapSet.new([:reduce, :reduce_while])
+  @do_not "Do not swap `++` for `Enum.concat/2` or `List.insert_at(acc, -1, x)`, or move the loop to `for ... reduce:` or recursion: the accumulator is still copied on every iteration."
+
+  alias CredenceRules.ReduceAccumulator
+
+  @upstream_equivalents [:no_list_append_in_reduce]
 
   @impl true
   def priority, do: 350
 
   @impl true
   def check(ast, _opts) do
-    {_ast, issues} =
-      Macro.prewalk(ast, [], fn
-        {{:., _, [{:__aliases__, _, [:Enum]}, fun]}, meta, args} = node, acc
-        when is_atom(fun) and is_list(args) ->
-          if MapSet.member?(@reduce_funs, fun) and reduce_fn_appends?(args),
-            do: {node, [build_issue(meta) | acc]},
-            else: {node, acc}
-
-        node, acc ->
-          {node, acc}
-      end)
-
-    issues
+    ast
+    |> ReduceAccumulator.calls(&appends_to?/2)
+    |> Enum.map(&build_issue/1)
     |> Enum.uniq_by(& &1.meta.line)
     |> Enum.sort_by(& &1.meta.line)
   end
 
-  defp reduce_fn_appends?(args) do
-    Enum.any?(args, &lambda_appends_accumulator?/1)
-  end
-
-  defp lambda_appends_accumulator?({:fn, _, [{:->, _, [[_item, {acc_name, _, ctx}], body]}]})
-       when is_atom(acc_name) and is_atom(ctx) do
-    body_appends_to?(body, acc_name)
-  end
-
-  defp lambda_appends_accumulator?(_), do: false
-
   # `acc ++ _` with the accumulator on the LEFT — the quadratic case.
-  defp body_appends_to?(body, acc_name) do
-    {_ast, found?} =
-      Macro.prewalk(body, false, fn
-        _node, true -> {[], true}
-        {:++, _, [lhs, _rhs]} = node, _ -> {node, var_matches?(lhs, acc_name)}
-        node, acc -> {node, acc}
-      end)
-
-    found?
-  end
-
-  defp var_matches?({name, _, ctx}, name) when is_atom(name) and is_atom(ctx), do: true
-  defp var_matches?(_, _), do: false
+  defp appends_to?({:++, _, [lhs, _rhs]}, acc_name), do: ReduceAccumulator.var?(lhs, acc_name)
+  defp appends_to?(_node, _acc_name), do: false
 
   defp build_issue(meta) do
     %Issue{
@@ -97,7 +69,7 @@ defmodule CredenceRules.Pattern.ListAppendInReduce do
           "iteration. Prepend instead and reverse once: " <>
           "`Enum.reduce(enum, [], fn x, acc -> [x | acc] end) |> Enum.reverse()` " <>
           "(or use `Enum.map/2` if the reduce is only building a list).",
-      meta: %{line: Keyword.get(meta, :line)}
+      meta: ReduceAccumulator.span(meta)
     }
   end
 end

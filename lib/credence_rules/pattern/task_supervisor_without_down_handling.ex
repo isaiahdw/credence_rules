@@ -95,6 +95,8 @@ defmodule CredenceRules.Pattern.TaskSupervisorWithoutDownHandling do
 
   use CredenceRules.Rule
 
+  @do_not "Do not move the `async_nolink` call into a helper that the callback calls: the replies still land in this process's mailbox unhandled."
+
   alias CredenceRules.OtpModule
 
   @callback_names MapSet.new([
@@ -110,22 +112,7 @@ defmodule CredenceRules.Pattern.TaskSupervisorWithoutDownHandling do
   def priority, do: 470
 
   @impl true
-  def check(ast, _opts) do
-    {_ast, issues} =
-      Macro.prewalk(ast, [], fn
-        {:defmodule, _meta, [_alias, [{:do, body}]]} = node, acc ->
-          if OtpModule.uses_genserver?(body),
-            do: {node, scan_module(body) ++ acc},
-            else: {node, acc}
-
-        node, acc ->
-          {node, acc}
-      end)
-
-    issues
-    |> Enum.uniq_by(& &1.meta.line)
-    |> Enum.sort_by(& &1.meta.line)
-  end
+  def check(ast, _opts), do: OtpModule.scan_process_modules(ast, &scan_module/1)
 
   defp scan_module(body) do
     spawns = find_async_nolinks_in_callbacks(body)

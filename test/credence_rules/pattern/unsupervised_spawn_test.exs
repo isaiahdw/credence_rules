@@ -3,9 +3,9 @@ defmodule CredenceRules.Pattern.UnsupervisedSpawnTest do
 
   alias CredenceRules.Pattern.UnsupervisedSpawn
 
-  defp analyze(source) do
+  defp analyze(source, opts \\ []) do
     {:ok, ast} = Code.string_to_quoted(source)
-    UnsupervisedSpawn.check(ast, [])
+    UnsupervisedSpawn.check(ast, opts)
   end
 
   describe "check/2 — flagged" do
@@ -339,6 +339,37 @@ defmodule CredenceRules.Pattern.UnsupervisedSpawnTest do
 
       assert [issue] = analyze(source)
       assert issue.message =~ "Task.start_link/1"
+    end
+  end
+
+  describe "check/2 — test files" do
+    @case_template_test ~S"""
+    defmodule MyAppWeb.RoomChannelTest do
+      use MyAppWeb.ChannelCase
+
+      test "holds the lock" do
+        spawn_link(fn -> hold_lock() end)
+      end
+    end
+    """
+
+    test "does NOT flag a test module that uses a project case template" do
+      assert analyze(@case_template_test, source_path: "test/my_app_web/room_channel_test.exs") ==
+               []
+    end
+
+    test "does NOT flag a test double under test/support" do
+      source = ~S"""
+      defmodule MyApp.NoopRuntime do
+        def connect(runtime), do: spawn(fn -> loop(runtime) end)
+      end
+      """
+
+      assert analyze(source, source_path: "test/support/noop_runtime.ex") == []
+    end
+
+    test "DOES flag the same module body under lib" do
+      assert [_] = analyze(@case_template_test, source_path: "lib/my_app_web/room_channel.ex")
     end
   end
 end

@@ -47,74 +47,34 @@ defmodule CredenceRules.Pattern.SleepInGenServerCallback do
 
   use CredenceRules.Rule
 
+  @do_not "Do not move the sleep into a helper function or spell it `receive do after ms -> :ok end`: the callback still blocks the whole mailbox."
+
   alias CredenceRules.OtpModule
 
-  @callback_names MapSet.new([
-                    :handle_call,
-                    :handle_cast,
-                    :handle_info,
-                    :handle_continue,
-                    :handle_event,
-                    :init,
-                    :terminate,
-                    :code_change,
-                    :format_status
-                  ])
+  @callback_names [
+    :handle_call,
+    :handle_cast,
+    :handle_info,
+    :handle_continue,
+    :handle_event,
+    :init,
+    :terminate,
+    :code_change,
+    :format_status
+  ]
 
   @impl true
   def priority, do: 470
 
+  # Only modules that `use GenServer` (or `GenStage`) have a mailbox
+  # that sleeps would block — a plain module with `def handle_info`
+  # is just a function happening to be named that.
   @impl true
-  def check(ast, _opts) do
-    # Scan defmodule-by-defmodule. Only modules that actually `use
-    # GenServer` (or `GenStage`) have a mailbox that sleeps would
-    # block — a plain module with `def handle_info` is just a
-    # function happening to be named that.
-    {_ast, issues} =
-      Macro.prewalk(ast, [], fn
-        {:defmodule, _meta, [_alias, [{:do, body}]]} = node, acc ->
-          if OtpModule.uses_genserver?(body),
-            do: {node, scan_module(body) ++ acc},
-            else: {node, acc}
+  def check(ast, _opts), do: OtpModule.scan_callbacks(ast, @callback_names, &scan_for_sleep/1)
 
-        node, acc ->
-          {node, acc}
-      end)
-
-    issues
-    |> Enum.uniq_by(& &1.meta.line)
-    |> Enum.sort_by(& &1.meta.line)
-  end
-
-  defp scan_module(body) do
-    {_ast, issues} =
-      Macro.prewalk(body, [], fn node, acc ->
-        case maybe_callback_body(node) do
-          {:ok, def_body} -> {node, scan_body(def_body) ++ acc}
-          :other -> {node, acc}
-        end
-      end)
-
-    Enum.reverse(issues)
-  end
-
-  defp maybe_callback_body({kind, _, [head, [{:do, body}]]})
-       when kind in [:def, :defp] do
-    name =
-      case head do
-        {:when, _, [{name, _, _args}, _guard]} when is_atom(name) -> name
-        {name, _, _args} when is_atom(name) -> name
-        _ -> nil
-      end
-
-    if name && MapSet.member?(@callback_names, name),
-      do: {:ok, body},
-      else: :other
-  end
-
-  defp maybe_callback_body(_), do: :other
-
-  defp scan_body(body) do
+  # Returns the issues last call first, so the last sleep on a line is
+  # the one reported for it.
+  defp scan_for_sleep(body) do
     {_ast, issues} =
       Macro.prewalk(body, [], fn
         # `Process.sleep(_)`
@@ -129,7 +89,7 @@ defmodule CredenceRules.Pattern.SleepInGenServerCallback do
           {node, acc}
       end)
 
-    Enum.reverse(issues)
+    issues
   end
 
   defp build_issue(meta, label) do

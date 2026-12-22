@@ -4,7 +4,7 @@ defmodule CredenceRules.Pattern.TruthyAccessReusedInBodyTest do
   alias CredenceRules.Pattern.TruthyAccessReusedInBody
 
   defp analyze(source, opts \\ []) do
-    {:ok, ast} = Code.string_to_quoted(source)
+    {:ok, ast} = Code.string_to_quoted(source, token_metadata: true)
     TruthyAccessReusedInBody.check(ast, [source: source] ++ opts)
   end
 
@@ -56,8 +56,25 @@ defmodule CredenceRules.Pattern.TruthyAccessReusedInBodyTest do
       assert [_] = analyze(source)
     end
 
-    test "flags if-do-else form" do
-      source = ~S|if user.email, do: send(user.email), else: log("no email")|
+    test "flags the block form with an else branch" do
+      source = ~S"""
+      if user.email do
+        send(user.email)
+      else
+        log("no email")
+      end
+      """
+
+      assert [_] = analyze(source)
+    end
+
+    test "flags an access reused outside the path argument of update_in" do
+      source = ~S"""
+      if state.hubs[id] do
+        update_in(state.hubs[id], &merge(&1, state.hubs[id]))
+      end
+      """
+
       assert [_] = analyze(source)
     end
 
@@ -80,6 +97,24 @@ defmodule CredenceRules.Pattern.TruthyAccessReusedInBodyTest do
   end
 
   describe "check/2 — not flagged" do
+    test "skips a one-line conditional expression" do
+      assert [] = analyze(~S|if user.email, do: send(user.email), else: log("no email")|)
+      assert [] = analyze(~S|query = if uri.query, do: uri.query <> "&", else: ""|)
+      assert [] = analyze(~S|if(assigns.as, do: [as: assigns.as], else: [])|)
+    end
+
+    test "skips an access reused only as a path argument" do
+      source = ~S"""
+      if state.hubs[id] do
+        update_in(state.hubs[id], &put_file_system(&1, file_system))
+      end
+      """
+
+      assert [] = analyze(source)
+      assert [] = analyze("if state.objects[ref], do: put_in(state.objects[ref], nil)")
+      assert [] = analyze("if state.objects[ref], do: pop_in(state.objects[ref])")
+    end
+
     test "body doesn't reuse the gated value (pure boolean test)" do
       source = ~S|if state.flag, do: log("set")|
       assert [] = analyze(source)

@@ -3,9 +3,9 @@ defmodule CredenceRules.Pattern.BooleanFlagArgumentTest do
 
   alias CredenceRules.Pattern.BooleanFlagArgument
 
-  defp analyze(source) do
+  defp analyze(source, opts \\ []) do
     {:ok, ast} = Code.string_to_quoted(source)
-    BooleanFlagArgument.check(ast, source: source)
+    BooleanFlagArgument.check(ast, [source: source] ++ opts)
   end
 
   defp analyze_sourceror(source) do
@@ -53,6 +53,49 @@ defmodule CredenceRules.Pattern.BooleanFlagArgumentTest do
 
     test "boolean parameter with no default" do
       assert [] = analyze("def f(x, flag), do: flag")
+    end
+
+    test "function that returns the parameter" do
+      fallback = ~S"""
+      def boolean!(env, default \\ false) do
+        case System.get_env(env) do
+          nil -> default
+          var -> var in ~w(true 1)
+        end
+      end
+      """
+
+      switch = ~S"""
+      def boolean!(env, strict \\ false) do
+        case System.get_env(env) do
+          nil -> not strict
+          var -> var in ~w(true 1)
+        end
+      end
+      """
+
+      assert [] = analyze(fallback)
+      assert [_] = analyze(switch)
+    end
+
+    test "setter named after the parameter" do
+      assert [] = analyze(~S"defp set_dirty(data, dirty \\ true), do: set!(data, dirty: dirty)")
+
+      assert [] =
+               analyze(
+                 ~S"def put_enabled(config, enabled? \\ true), do: Map.put(config, :enabled?, enabled?)"
+               )
+
+      assert [_] = analyze(~S"defp set_state(data, dirty \\ true), do: set!(data, dirty: dirty)")
+    end
+
+    test "test files" do
+      source =
+        ~S"defp claims(email, email_verified \\ true), do: %{email: email, email_verified: email_verified}"
+
+      assert [_] = analyze(source, source_path: "lib/my_app/claims.ex")
+      assert [] = analyze(source, source_path: "test/my_app/claims_test.exs")
+      assert [] = analyze(source, source_path: "test/support/fixtures.ex")
     end
 
     test "no parameters" do

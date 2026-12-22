@@ -6,15 +6,17 @@ defmodule Mix.Tasks.Credence.Check.Formatter.Ai do
   line, no whitespace):
 
       {
-        "version": "0.1.0",
+        "version": "0.2.0",
         "files": 42,
         "lines": 8420,
         "findings": 3,
         "weighted_findings": 7,
-        "score": 96.5,
+        "findings_per_kloc": 0.4,
+        "weighted_per_kloc": 0.8,
+        "score": 99.3,
         "scores_by_category": {
           "concurrency": 100.0,
-          "safety": 97.5,
+          "safety": 99.5,
           "test_quality": 100.0,
           "documentation": 99.0,
           "naming": 100.0,
@@ -46,12 +48,21 @@ defmodule Mix.Tasks.Credence.Check.Formatter.Ai do
   The `score` is a **severity-weighted penalty**: `max(0, 100 ×
   (1 − weighted_findings / SCALE))`. Each finding subtracts
   points by severity (high=5, medium=2, low=1) × `100 / SCALE`
-  (default SCALE=200, so each weight unit = 0.5 points). See
+  (default SCALE=1000, so each weight unit = 0.1 points). See
   `CredenceRules.Score` for the full formula and tunables.
 
+  `findings_per_kloc` and `weighted_per_kloc` are findings and weighted
+  findings per 1,000 non-empty lines (`null` when no lines were
+  counted). Use them to compare projects or runs of different size: the
+  score reaches 0 on a large project.
+
+  `changed` is `null` for a whole-project run. In changed-code mode it
+  is `{"base": "origin/main", "merge_base": "<sha>", "files": 3}`, and
+  `score`, `findings` and `findings_by_file` cover changed lines only.
+
   Per-category scores apply the same formula filtered to that
-  category's findings — `"safety": 97.5` means "safety findings
-  cost this category 2.5 points (5 weighted units) against its
+  category's findings — `"safety": 99.5` means "safety findings
+  cost this category 0.5 points (5 weighted units) against its
   budget."
 
   Grouping by file matches rustqual's `ai-json` shape — agents
@@ -72,6 +83,9 @@ defmodule Mix.Tasks.Credence.Check.Formatter.Ai do
     Agents should self-check each carve-out before applying the
     fix; the human moduledoc has the long form. Empty list if
     none defined.
+  - `do_not` — the rewrite that would stop the rule from matching
+    while leaving the defect in place, from the rule's `@do_not`
+    attribute. `null` for rules that define none.
   - `docs_url` — URL pointing at the rule module's source on
     GitHub (or the project's configured `:docs_url_base`).
     Agents can `WebFetch` (or curl, or paste into a browser) for
@@ -104,9 +118,12 @@ defmodule Mix.Tasks.Credence.Check.Formatter.Ai do
       lines: totals.lines,
       findings: totals.issues,
       weighted_findings: totals.weighted_findings,
+      findings_per_kloc: score.per_kloc && score.per_kloc.findings,
+      weighted_per_kloc: score.per_kloc && score.per_kloc.weighted,
       score: overall,
       scores_by_category: scores_by_category(by_category),
       baseline: baseline_payload(baseline_status, new_issues, baselined_issues),
+      changed: Map.get(report, :changed),
       findings_by_file: findings_by_file(issues, new_issues)
     }
 
@@ -128,7 +145,7 @@ defmodule Mix.Tasks.Credence.Check.Formatter.Ai do
   end
 
   defp findings_by_file(issues, new_issues) do
-    new_keys = MapSet.new(new_issues, &issue_key/1)
+    new_keys = MapSet.new(new_issues, &Finding.key/1)
 
     issues
     |> Enum.group_by(& &1.path)
@@ -137,23 +154,19 @@ defmodule Mix.Tasks.Credence.Check.Formatter.Ai do
     end)
   end
 
-  # Baselined-display key: stable fingerprint, computed on the fly
-  # if absent. Matches Baseline.diff/2 — the "baselined" boolean
-  # in the JSON output can't disagree with the baseline gate.
-  defp issue_key(%{fingerprint: fp}) when is_binary(fp), do: fp
-  defp issue_key(issue), do: CredenceRules.Finding.fingerprint(issue)
-
   defp finding_entry(%{rule: rule, message: message, line: line} = issue, new_keys) do
     %{
       category: Category.for_rule(rule),
       rule: rule,
       advisory: CredenceRules.advisory?(rule),
-      baselined: not MapSet.member?(new_keys, issue_key(issue)),
+      baselined: not MapSet.member?(new_keys, Finding.key(issue)),
       line: line || 0,
       detail: message,
       severity: Map.get(issue, :severity),
       confidence: Map.get(issue, :confidence),
       fingerprint: Map.get(issue, :fingerprint),
+      # `path:first-last` of every copy, for the duplication rules.
+      locations: issue |> Map.get(:meta) |> locations(),
       # Agent-targeted fields: structured fix recommendation,
       # list of carve-outs the LLM should self-check before
       # applying the fix, plus two retrieval primitives for the
@@ -162,10 +175,14 @@ defmodule Mix.Tasks.Credence.Check.Formatter.Ai do
       # shell-only environments).
       hint: Finding.hint_for(rule),
       carve_outs: Finding.carve_outs_for(rule),
+      do_not: Finding.do_not_for(rule),
       docs_url: Finding.docs_url(rule),
       docs_fetch_command: Finding.docs_fetch_command(rule)
     }
   end
+
+  defp locations(%{locations: locations}) when is_list(locations), do: locations
+  defp locations(_meta), do: nil
 
   defp version do
     case Application.spec(:credence_rules, :vsn) do

@@ -88,6 +88,8 @@ defmodule CredenceRules.Pattern.SideEffectInPipe do
     "Occasionally the `:ok` return is genuinely wanted downstream — reviewer call."
   ]
 
+  @do_not "Do not wrap the call in `then/2` or a helper that still returns `:ok`: the next stage still receives `:ok` instead of the data."
+
   @impl true
   def check(ast, _opts) do
     {_ast, issues} =

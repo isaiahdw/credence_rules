@@ -89,6 +89,8 @@ defmodule CredenceRules.Pattern.OptionBranchedFunction do
     "Confidence is :medium — heuristic. Reviewer: does this `case` represent unrelated code paths (split it) or one operation with a parameter (leave it)?"
   ]
 
+  @do_not "Do not rename the `opts` parameter or bind the lookup to a variable before the `case`: the function is still several functions behind one option."
+
   alias CredenceRules.AstKeyword
 
   @opts_param_names ~w(opts options config)a

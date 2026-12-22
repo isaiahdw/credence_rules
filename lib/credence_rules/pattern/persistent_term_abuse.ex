@@ -79,6 +79,8 @@ defmodule CredenceRules.Pattern.PersistentTermAbuse do
 
   use CredenceRules.Rule
 
+  @do_not "Do not move the `:persistent_term.put/2` call into a helper in another module: every write still triggers a global garbage collection."
+
   alias CredenceRules.OtpModule
 
   @write_funs ~w(put erase)a
@@ -88,23 +90,11 @@ defmodule CredenceRules.Pattern.PersistentTermAbuse do
 
   @impl true
   def check(ast, _opts) do
-    {_ast, issues} =
-      Macro.prewalk(ast, [], fn
-        # Only scan modules that `use GenServer` — plain modules using
-        # `:persistent_term` as a lazy cache (read-with-default, write-on-miss)
-        # are idiomatic and not the failure mode this rule targets.
-        {:defmodule, _meta, [_alias, [{:do, body}]]} = node, acc ->
-          if OtpModule.uses_genserver?(body),
-            do: {node, scan_module(body) ++ acc},
-            else: {node, acc}
-
-        node, acc ->
-          {node, acc}
-      end)
-
-    issues
-    |> Enum.uniq_by(& &1.meta.line)
-    |> Enum.sort_by(& &1.meta.line)
+    # Plain modules using `:persistent_term` as a lazy cache
+    # (read-with-default, write-on-miss) are idiomatic and not the
+    # failure mode this rule targets, so only process modules are
+    # scanned.
+    OtpModule.scan_process_modules(ast, &scan_module/1)
   end
 
   defp scan_module(body) do
@@ -112,7 +102,7 @@ defmodule CredenceRules.Pattern.PersistentTermAbuse do
       Macro.prewalk(body, [], fn
         {kind, _meta, [head, [{:do, def_body}]]} = node, acc when kind in [:def, :defp] ->
           cond do
-            init_def?(head) -> {node, acc}
+            OtpModule.init_head?(head) -> {node, acc}
             terminate_def?(head) -> {node, scan_body(def_body, [:put]) ++ acc}
             true -> {node, scan_body(def_body, @write_funs) ++ acc}
           end
@@ -123,10 +113,6 @@ defmodule CredenceRules.Pattern.PersistentTermAbuse do
 
     Enum.reverse(issues)
   end
-
-  defp init_def?({:when, _, [inner, _]}), do: init_def?(inner)
-  defp init_def?({:init, _, [_]}), do: true
-  defp init_def?(_), do: false
 
   # `terminate/2` is the GenServer shutdown callback. `erase/1` here is
   # one-shot cleanup at process death — exactly when the global-GC cost

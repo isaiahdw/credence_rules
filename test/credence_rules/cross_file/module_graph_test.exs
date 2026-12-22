@@ -85,8 +85,8 @@ defmodule CredenceRules.CrossFile.ModuleGraphTest do
       sccs = ModuleGraph.strongly_connected_components(graph)
 
       multi_sccs = Enum.filter(sccs, &(length(&1) >= 2))
-      assert length(multi_sccs) == 1
-      assert Enum.sort(hd(multi_sccs)) == ["A", "B"]
+      assert [scc] = multi_sccs
+      assert Enum.sort(scc) == ["A", "B"]
     end
 
     test "detects a 3-module cycle" do
@@ -103,8 +103,8 @@ defmodule CredenceRules.CrossFile.ModuleGraphTest do
         |> ModuleGraph.strongly_connected_components()
         |> Enum.filter(&(length(&1) >= 2))
 
-      assert length(multi_sccs) == 1
-      assert Enum.sort(hd(multi_sccs)) == ["A", "B", "C"]
+      assert [scc] = multi_sccs
+      assert Enum.sort(scc) == ["A", "B", "C"]
     end
 
     test "doesn't detect a cycle in a DAG" do
@@ -178,8 +178,9 @@ defmodule CredenceRules.CrossFile.ModuleGraphTest do
     test "facade + grouped-alias children no longer fabricates an SCC" do
       # Real-world shape: Discovery facade
       # delegates to Manager / Publisher; children use grouped
-      # alias to reference siblings. Previously this fabricated
-      # a {Discovery, Manager, Publisher} SCC.
+      # alias to reference siblings. The grouped-alias prefix
+      # `Discovery` is not an edge, so there is no
+      # {Discovery, Manager, Publisher} SCC.
       files = [
         file("discovery.ex", ~S"""
         defmodule Discovery do
@@ -212,7 +213,7 @@ defmodule CredenceRules.CrossFile.ModuleGraphTest do
       # Manager <-> Publisher IS a real cycle (each aliases +
       # calls the other). Discovery (facade) is NOT in the cycle —
       # children only reference siblings, not the parent prefix.
-      assert length(sccs) == 1
+      assert [_] = sccs
       [scc] = sccs
       assert Enum.sort(scc) == ["Discovery.Manager", "Discovery.Publisher"]
       refute "Discovery" in scc, "facade should not be in the SCC"
@@ -235,6 +236,130 @@ defmodule CredenceRules.CrossFile.ModuleGraphTest do
 
       assert [scc] = sccs
       assert Enum.sort(scc) == ["A", "B"]
+    end
+  end
+
+  describe "alias resolution" do
+    test "a nested reference through an alias reaches the full module" do
+      files = [
+        file("feed.ex", ~S"""
+        defmodule MyAppWeb.FeedController do
+          alias MyAppWeb.Xml
+
+          def sitemap, do: Xml.Sitemap.document()
+        end
+        """),
+        file("xml.ex", "defmodule MyAppWeb.Xml do\n  def person, do: :ok\nend\n"),
+        file("sitemap.ex", "defmodule MyAppWeb.Xml.Sitemap do\n  def document, do: :ok\nend\n")
+      ]
+
+      graph = ModuleGraph.build(files)
+
+      assert ModuleGraph.fan_in(graph, "MyAppWeb.Xml.Sitemap") == ["MyAppWeb.FeedController"]
+    end
+
+    test "resolves through `as:` and grouped aliases" do
+      files = [
+        file("a.ex", ~S"""
+        defmodule MyApp.A do
+          alias MyApp.Store, as: S
+          alias MyApp.{Mail}
+
+          def go, do: {S.Disk.read(), Mail.Sender.send()}
+        end
+        """),
+        file("disk.ex", "defmodule MyApp.Store.Disk do\n  def read, do: :ok\nend\n"),
+        file("sender.ex", "defmodule MyApp.Mail.Sender do\n  def send, do: :ok\nend\n")
+      ]
+
+      graph = ModuleGraph.build(files)
+
+      assert ModuleGraph.fan_out(graph, "MyApp.A") == ["MyApp.Mail.Sender", "MyApp.Store.Disk"]
+    end
+
+    test "leaves a reference alone when no alias names its first segment" do
+      files = [
+        file("a.ex", "defmodule MyApp.A do\n  def go, do: Xml.Sitemap.document()\nend\n"),
+        file("sitemap.ex", "defmodule MyAppWeb.Xml.Sitemap do\n  def document, do: :ok\nend\n")
+      ]
+
+      graph = ModuleGraph.build(files)
+
+      assert ModuleGraph.fan_out(graph, "MyApp.A") == []
+    end
+  end
+
+  describe "code_references/1" do
+    test "lists the modules the code uses, with aliases expanded" do
+      {_path, ast} =
+        file("a.ex", ~S"""
+        defmodule MyApp.A do
+          alias MyApp.Store
+          alias MyApp.Mail, as: M
+          alias MyApp.Unused
+
+          def go(%Store{} = store), do: M.Sender.send(store, MyApp.Clock.now())
+        end
+        """)
+
+      assert ModuleGraph.code_references(ast) ==
+               ["MyApp.A", "MyApp.Clock", "MyApp.Mail.Sender", "MyApp.Store"]
+    end
+
+    test "leaves out association arguments inside a schema block only" do
+      {_path, ast} =
+        file("post.ex", ~S"""
+        defmodule Blog.Post do
+          use Ecto.Schema
+
+          schema "posts" do
+            belongs_to :author, Blog.Author
+            field :state, Ecto.Enum, values: Blog.State.values()
+          end
+
+          def has_many(name, module), do: {name, module, Blog.Registry}
+        end
+        """)
+
+      assert ModuleGraph.code_references(ast) ==
+               ["Blog.Post", "Blog.Registry", "Blog.State", "Ecto.Enum", "Ecto.Schema"]
+    end
+  end
+
+  describe "aliases/1 and expand/2" do
+    test "expands a name against the file's alias declarations" do
+      ast =
+        Code.string_to_quoted!("""
+        defmodule Blog.Feed do
+          alias Blog.Post
+          alias Blog.Accounts.User, as: Author
+          alias Blog.{Tag, Comment}
+        end
+        """)
+
+      aliases = ModuleGraph.aliases(ast)
+
+      assert ModuleGraph.expand("Post", aliases) == "Blog.Post"
+      assert ModuleGraph.expand("Post.Draft", aliases) == "Blog.Post.Draft"
+      assert ModuleGraph.expand("Author", aliases) == "Blog.Accounts.User"
+      assert ModuleGraph.expand("Comment", aliases) == "Blog.Comment"
+      assert ModuleGraph.expand("Enum", aliases) == "Enum"
+    end
+  end
+
+  describe "keep_edges/2" do
+    test "drops the rejected edges from both directions" do
+      files = [
+        file("a.ex", "defmodule A do\n  def x, do: {B.y(), C.z()}\nend\n"),
+        file("b.ex", "defmodule B do\n  def y, do: :ok\nend\n"),
+        file("c.ex", "defmodule C do\n  def z, do: :ok\nend\n")
+      ]
+
+      graph = files |> ModuleGraph.build() |> ModuleGraph.keep_edges(fn _source, target -> target != "B" end)
+
+      assert ModuleGraph.fan_out(graph, "A") == ["C"]
+      assert ModuleGraph.fan_in(graph, "B") == []
+      assert ModuleGraph.fan_in(graph, "C") == ["A"]
     end
   end
 end

@@ -41,35 +41,59 @@ defmodule CredenceRules.Pattern.HdOrTlCall do
     `tl/1`.
   - Guard-friendly siblings (`is_list`, `length`, `match?`) are
     unrelated and not flagged.
+
+  ## Not flagged
+
+  - Test files: a file under a `test` directory, a `*_test.exs` file,
+    or a module that uses `ExUnit.Case`. `hd(user.emails).email` in a
+    test fails the test on an empty list, which is the wanted outcome.
+  - A module-attribute argument, `hd(@retry_delays)`: the list is a
+    compile-time constant.
+  - Calls inside `defguard` / `defguardp`: a guard cannot pattern match.
   """
 
   use CredenceRules.Rule
+
+  @confidence :medium
+
+  @do_not "Do not swap to `List.first/1`, `Enum.at(list, 0)` or `:erlang.hd/1`: the empty list is still not matched explicitly."
+
+  alias CredenceRules.TestPath
 
   @impl true
   def priority, do: 350
 
   @impl true
-  def check(ast, _opts) do
+  def check(ast, opts) do
+    if TestPath.test_code?(ast, opts), do: [], else: ast |> find_calls() |> Enum.reverse()
+  end
+
+  defp find_calls(ast) do
     {_ast, issues} =
       Macro.prewalk(ast, [], fn
-        {:hd, meta, [_arg]} = node, acc ->
-          {node, [build_issue(meta, :hd) | acc]}
+        {guard, _meta, _args}, acc when guard in [:defguard, :defguardp] ->
+          {[], acc}
 
-        {:tl, meta, [_arg]} = node, acc ->
-          {node, [build_issue(meta, :tl) | acc]}
+        {fun, _meta, [{:@, _, _}]} = node, acc when fun in [:hd, :tl] ->
+          {node, acc}
+
+        {fun, meta, [_arg]} = node, acc when fun in [:hd, :tl] ->
+          {node, [build_issue(meta, fun) | acc]}
 
         # Fully-qualified Kernel form
-        {{:., _, [{:__aliases__, _, [:Kernel]}, :hd]}, meta, [_arg]} = node, acc ->
-          {node, [build_issue(meta, :hd) | acc]}
+        {{:., _, [{:__aliases__, _, [:Kernel]}, fun]}, _meta, [{:@, _, _}]} = node, acc
+        when fun in [:hd, :tl] ->
+          {node, acc}
 
-        {{:., _, [{:__aliases__, _, [:Kernel]}, :tl]}, meta, [_arg]} = node, acc ->
-          {node, [build_issue(meta, :tl) | acc]}
+        {{:., _, [{:__aliases__, _, [:Kernel]}, fun]}, meta, [_arg]} = node, acc
+        when fun in [:hd, :tl] ->
+          {node, [build_issue(meta, fun) | acc]}
 
         node, acc ->
           {node, acc}
       end)
 
-    Enum.reverse(issues)
+    issues
   end
 
   defp build_issue(meta, fun) do
